@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codex_bridge": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server.mjs",
+        "--data-dir=${PLUGIN_DATA}",
+        "--ws-url=ws://127.0.0.1:4500"
+      ]
+    }
+  }
+}

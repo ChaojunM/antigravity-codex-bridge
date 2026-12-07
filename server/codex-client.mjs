@@ -1,0 +1,1326 @@
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function appendCapped(current, addition, maxChars) {
+  const next = (current || '') + (addition || '');
+  if (next.length <= maxChars) return next;
+  return next.slice(next.length - maxChars);
+}
+
+function parseSemverTuple(versionText) {
+  const match = String(versionText || '').match(/(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+  if (!match) return [0, 0, 0, 0];
+  const major = Number(match[1]) || 0;
+  const minor = Number(match[2]) || 0;
+  const patch = Number(match[3]) || 0;
+  // Stable releases sort slightly above prereleases of the exact same major.minor.patch
+  const preWeight = match[4] ? 0 : 1;
+  return [major, minor, patch, preWeight];
+}
+
+function compareSemverTuple(a, b) {
+  for (let i = 0; i < 4; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+function probeCodexVersion(exePath) {
+  try {
+    const out = execFileSync(exePath, ['--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return { ok: true, raw: out.trim(), tuple: parseSemverTuple(out) };
+  } catch {
+    return { ok: false, raw: '', tuple: [0, 0, 0, 0] };
+  }
+}
+
+function collectWin32CodexCandidates() {
+  const candidates = [];
+  if (process.env.CODEX_BINARY_PATH && fs.existsSync(process.env.CODEX_BINARY_PATH)) {
+    candidates.push({ exe: process.env.CODEX_BINARY_PATH, priority: 100 });
+  }
+
+  const home = os.homedir();
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const archTriple = process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
+  const vscodeArch = process.arch === 'arm64' ? 'windows-aarch64' : 'windows-x86_64';
+  const pkgName = process.arch === 'arm64' ? 'codex-win32-arm64' : 'codex-win32-x64';
+
+  // 1. VS Code / Cursor / Windsurf / Antigravity OpenAI ChatGPT/Codex extensions
+  for (const extRoot of [
+    path.join(home, '.vscode', 'extensions'),
+    path.join(home, '.cursor', 'extensions'),
+  ]) {
+    try {
+      if (fs.existsSync(extRoot)) {
+        for (const entry of fs.readdirSync(extRoot)) {
+          if (/^openai\.chatgpt-/i.test(entry)) {
+            const exe = path.join(extRoot, entry, 'bin', vscodeArch, 'codex.exe');
+            if (fs.existsSync(exe)) candidates.push({ exe, priority: 30 });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Codex Desktop App (WindowsApps MSIX package)
+  const windowsApps = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsApps');
+  try {
+    if (fs.existsSync(windowsApps)) {
+      for (const entry of fs.readdirSync(windowsApps)) {
+        if (/^OpenAI\.Codex_/i.test(entry)) {
+          const exe = path.join(windowsApps, entry, 'app', 'resources', 'codex.exe');
+          if (fs.existsSync(exe)) candidates.push({ exe, priority: 20 });
+        }
+      }
+    }
+  } catch {}
+
+  // 3. Global npm @openai/codex binary
+  const npmRoot = path.join(appData, 'npm', 'node_modules', '@openai');
+  for (const p of [
+    path.join(npmRoot, 'codex', 'node_modules', '@openai', pkgName, 'vendor', archTriple, 'bin', 'codex.exe'),
+    path.join(npmRoot, pkgName, 'vendor', archTriple, 'bin', 'codex.exe'),
+    path.join(npmRoot, 'codex', 'vendor', archTriple, 'bin', 'codex.exe'),
+  ]) {
+    if (fs.existsSync(p)) candidates.push({ exe: p, priority: 10 });
+  }
+
+  return candidates;
+}
+
+function resolveCodexBinaryWin32(cacheFilePath = '') {
+  // Fast path: reuse cached resolved binary path for 24h if the executable still exists.
+  if (cacheFilePath && !process.env.CODEX_BINARY_PATH) {
+    try {
+      if (fs.existsSync(cacheFilePath)) {
+        const cached = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
+        const ageMs = Date.now() - (cached.checkedAt || 0);
+        if (cached.exe && fs.existsSync(cached.exe) && ageMs < 24 * 60 * 60 * 1000) {
+          return { exe: cached.exe, prefixArgs: cached.prefixArgs || [], version: cached.version || '' };
+        }
+      }
+    } catch {}
+  }
+
+  const candidates = collectWin32CodexCandidates();
+  let best = null;
+  for (const c of candidates) {
+    const ver = probeCodexVersion(c.exe);
+    if (!ver.ok) continue;
+    if (!best) {
+      best = { ...c, ver };
+      continue;
+    }
+    const cmp = compareSemverTuple(ver.tuple, best.ver.tuple);
+    if (cmp > 0 || (cmp === 0 && c.priority > best.priority)) {
+      best = { ...c, ver };
+    }
+  }
+  if (best) {
+    const resolved = { exe: best.exe, prefixArgs: [], version: best.ver.raw };
+    if (cacheFilePath) {
+      try {
+        fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
+        fs.writeFileSync(cacheFilePath, JSON.stringify({ ...resolved, checkedAt: Date.now() }, null, 2), 'utf8');
+      } catch {}
+    }
+    return resolved;
+  }
+
+  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const npmCodexJs = path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  if (fs.existsSync(npmCodexJs)) {
+    return { exe: process.execPath, prefixArgs: [npmCodexJs], version: '' };
+  }
+  return { exe: 'codex.cmd', prefixArgs: [], version: '' };
+}
+
+function psSingleQuote(s) {
+  return `'${String(s).replace(/'/g, "''")}'`;
+}
+
+function collectPosixCodexCandidates() {
+  const candidates = [];
+  if (process.env.CODEX_BINARY_PATH && fs.existsSync(process.env.CODEX_BINARY_PATH)) {
+    candidates.push({ exe: process.env.CODEX_BINARY_PATH, priority: 100 });
+  }
+
+  const home = os.homedir();
+  const extBinArch =
+    process.platform === 'darwin'
+      ? process.arch === 'arm64'
+        ? 'darwin-arm64'
+        : 'darwin-x86_64'
+      : process.arch === 'arm64'
+        ? 'linux-aarch64'
+        : 'linux-x86_64';
+
+  // 1. VS Code / Cursor OpenAI ChatGPT/Codex extensions
+  for (const extRoot of [
+    path.join(home, '.vscode', 'extensions'),
+    path.join(home, '.cursor', 'extensions'),
+  ]) {
+    try {
+      if (fs.existsSync(extRoot)) {
+        for (const entry of fs.readdirSync(extRoot)) {
+          if (/^openai\.chatgpt-/i.test(entry)) {
+            const exe = path.join(extRoot, entry, 'bin', extBinArch, 'codex');
+            if (fs.existsSync(exe)) candidates.push({ exe, priority: 30 });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 2. macOS Codex Desktop App
+  if (process.platform === 'darwin') {
+    for (const appExe of [
+      '/Applications/Codex.app/Contents/Resources/codex',
+      path.join(home, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'),
+    ]) {
+      if (fs.existsSync(appExe)) candidates.push({ exe: appExe, priority: 20 });
+    }
+  }
+
+  // 3. codex in PATH
+  candidates.push({ exe: 'codex', priority: 10 });
+  return candidates;
+}
+
+function resolveCodexBinaryPosix(cacheFilePath = '') {
+  if (cacheFilePath && !process.env.CODEX_BINARY_PATH) {
+    try {
+      if (fs.existsSync(cacheFilePath)) {
+        const cached = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
+        const ageMs = Date.now() - (cached.checkedAt || 0);
+        if (cached.exe && (cached.exe === 'codex' || fs.existsSync(cached.exe)) && ageMs < 24 * 60 * 60 * 1000) {
+          return { exe: cached.exe, version: cached.version || '' };
+        }
+      }
+    } catch {}
+  }
+
+  const candidates = collectPosixCodexCandidates();
+  let best = null;
+  for (const c of candidates) {
+    const ver = probeCodexVersion(c.exe);
+    if (!ver.ok) continue;
+    if (!best) {
+      best = { ...c, ver };
+      continue;
+    }
+    const cmp = compareSemverTuple(ver.tuple, best.ver.tuple);
+    if (cmp > 0 || (cmp === 0 && c.priority > best.priority)) {
+      best = { ...c, ver };
+    }
+  }
+  if (best) {
+    const resolved = { exe: best.exe, version: best.ver.raw };
+    if (cacheFilePath) {
+      try {
+        fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
+        fs.writeFileSync(cacheFilePath, JSON.stringify({ ...resolved, checkedAt: Date.now() }, null, 2), 'utf8');
+      } catch {}
+    }
+    return resolved;
+  }
+  return { exe: 'codex', version: '' };
+}
+
+export function buildSandboxPolicy(sandboxMode, cwd) {
+  switch (sandboxMode) {
+    case 'read-only':
+      return { type: 'readOnly', networkAccess: false };
+    case 'danger-full-access':
+      return { type: 'dangerFullAccess' };
+    case 'workspace-write':
+    default:
+      return {
+        type: 'workspaceWrite',
+        writableRoots: cwd ? [cwd] : [],
+        networkAccess: false,
+        excludeTmpdirEnvVar: false,
+        excludeSlashTmp: false,
+      };
+  }
+}
+
+export class CodexAppServerClient {
+  constructor({ wsUrl = 'ws://127.0.0.1:4500', dataDir }) {
+    this.wsUrl = wsUrl;
+    this.dataDir = dataDir || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'codex-bridge', '.data');
+    fs.mkdirSync(this.dataDir, { recursive: true });
+
+    this.ws = null;
+    this.connected = false;
+    this.serverInfo = null;
+    this.lastError = null;
+    this.nextRpcId = 1;
+    this.pending = new Map();
+    this.connectPromise = null;
+    this.modelsCache = this._readJson('models-cache.json', []);
+    this.modelsFetchedAt = 0;
+    this.modelsFetchPromise = null;
+    this.liveThreads = new Map();
+    this.pendingApprovals = new Map();
+    this.lastDispatch = this._readJson('last-dispatch.json', null);
+    fs.mkdirSync(path.join(this.dataDir, 'sessions'), { recursive: true });
+  }
+
+  _sanitizeSessionKey(sessionKey) {
+    const raw = String(sessionKey || '').trim();
+    if (!raw) return 'default';
+    return raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96) || 'default';
+  }
+
+  _sessionFile(sessionKey) {
+    return path.join('sessions', `${this._sanitizeSessionKey(sessionKey)}.json`);
+  }
+
+  _readSessionRecord(sessionKey) {
+    const safeKey = this._sanitizeSessionKey(sessionKey);
+    const existing = this._readJson(this._sessionFile(safeKey), null);
+    if (existing) return existing;
+    if (safeKey === 'default') {
+      return {
+        sessionKey: 'default',
+        prefs: this._readJson('prefs.json', null),
+        draft: this._readJson('draft.json', null),
+        lastDispatch: this._readJson('last-dispatch.json', null),
+      };
+    }
+    return {
+      sessionKey: safeKey,
+      prefs: null,
+      draft: null,
+      lastDispatch: null,
+    };
+  }
+
+  _writeSessionRecord(sessionKey, patch) {
+    const safeKey = this._sanitizeSessionKey(sessionKey);
+    const current = this._readSessionRecord(safeKey);
+    const next = {
+      ...current,
+      ...patch,
+      sessionKey: safeKey,
+      updatedAt: Date.now(),
+    };
+    this._writeJson(this._sessionFile(safeKey), next);
+    return next;
+  }
+
+  _defaultPrefs() {
+    const globalDefaults = this._readJson('prefs.json', {});
+    return {
+      cwd: '',
+      mode: 'new',
+      threadId: '',
+      model: globalDefaults.model || '',
+      effort: globalDefaults.effort || '',
+      fastMode: Boolean(globalDefaults.fastMode),
+      autoReview: globalDefaults.autoReview !== false,
+      sandbox: globalDefaults.sandbox || 'workspace-write',
+      approvalPolicy: globalDefaults.approvalPolicy || 'on-request',
+    };
+  }
+
+  _dataPath(file) {
+    return path.join(this.dataDir, file);
+  }
+
+  _readJson(file, fallback) {
+    try {
+      const p = this._dataPath(file);
+      if (!fs.existsSync(p)) return fallback;
+      return JSON.parse(fs.readFileSync(p, 'utf8'));
+    } catch {
+      return fallback;
+    }
+  }
+
+  _writeJson(file, value) {
+    try {
+      const target = this._dataPath(file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, JSON.stringify(value, null, 2), 'utf8');
+    } catch {
+      // Ignore persistence failures so runtime remains resilient.
+    }
+  }
+
+  getPrefs(sessionKey = 'default') {
+    const rec = this._readSessionRecord(sessionKey);
+    return { ...this._defaultPrefs(), ...(rec.prefs || {}) };
+  }
+
+  savePrefs(partial, sessionKey = 'default') {
+    const merged = { ...this.getPrefs(sessionKey), ...partial };
+    this._writeSessionRecord(sessionKey, { prefs: merged });
+    // Also remember model/effort/fastMode/sandbox/approvalPolicy as global defaults for future new conversations.
+    const globalPrev = this._readJson('prefs.json', {});
+    this._writeJson('prefs.json', {
+      ...globalPrev,
+      model: merged.model,
+      effort: merged.effort,
+      fastMode: merged.fastMode,
+      autoReview: merged.autoReview,
+      sandbox: merged.sandbox,
+      approvalPolicy: merged.approvalPolicy,
+      ...(this._sanitizeSessionKey(sessionKey) === 'default'
+        ? { cwd: merged.cwd, mode: merged.mode, threadId: merged.threadId }
+        : {}),
+    });
+    return merged;
+  }
+
+  getDraft(sessionKey = 'default') {
+    const rec = this._readSessionRecord(sessionKey);
+    return {
+      title: '',
+      plan: '',
+      planFile: '',
+      cwd: '',
+      threadId: '',
+      updatedAt: null,
+      ...(rec.draft || {}),
+    };
+  }
+
+  saveDraft(partial, sessionKey = 'default') {
+    const merged = {
+      ...this.getDraft(sessionKey),
+      ...partial,
+      updatedAt: Date.now(),
+    };
+    this._writeSessionRecord(sessionKey, { draft: merged });
+    if (this._sanitizeSessionKey(sessionKey) === 'default') {
+      this._writeJson('draft.json', merged);
+    }
+    return merged;
+  }
+
+  getLastDispatch(sessionKey = 'default') {
+    const rec = this._readSessionRecord(sessionKey);
+    return rec.lastDispatch || null;
+  }
+
+  getHealth() {
+    return {
+      wsUrl: this.wsUrl,
+      remoteCommand: `codex --remote ${this.wsUrl}`,
+      connected: this.connected,
+      serverInfo: this.serverInfo,
+      lastError: this.lastError,
+    };
+  }
+
+  _getOrCreateLive(threadId) {
+    if (!this.liveThreads.has(threadId)) {
+      this.liveThreads.set(threadId, {
+        threadId,
+        turnId: null,
+        status: 'idle',
+        activeFlags: [],
+        startedAt: null,
+        completedAt: null,
+        agentMessage: '',
+        reasoning: '',
+        commandOutput: '',
+        activeCommand: '',
+        planSteps: [],
+        diff: '',
+        timeline: [],
+        changedFiles: [],
+        events: [],
+        error: null,
+      });
+    }
+    return this.liveThreads.get(threadId);
+  }
+
+  _pushEvent(live, label, detail = '') {
+    live.events.push({
+      ts: Date.now(),
+      label,
+      detail: detail ? String(detail).slice(0, 240) : '',
+    });
+    if (live.events.length > 40) {
+      live.events = live.events.slice(live.events.length - 40);
+    }
+  }
+
+  _handleNotification(method, params) {
+    if (!params || typeof params !== 'object') return;
+    const threadId = params.threadId || params.thread?.id;
+    if (!threadId) return;
+    const live = this._getOrCreateLive(threadId);
+
+    switch (method) {
+      case 'turn/started': {
+        live.turnId = params.turn?.id || live.turnId;
+        live.status = 'inProgress';
+        live.startedAt = Date.now();
+        live.completedAt = null;
+        live.error = null;
+        live.agentMessage = '';
+        live.reasoning = '';
+        live.commandOutput = '';
+        this._pushEvent(live, 'Turn started', live.turnId || '');
+        break;
+      }
+      case 'turn/completed': {
+        live.turnId = params.turn?.id || live.turnId;
+        live.status = params.turn?.status || 'completed';
+        live.completedAt = Date.now();
+        if (params.turn?.error) {
+          live.error = params.turn.error.message || JSON.stringify(params.turn.error);
+        }
+        this._pushEvent(live, `Turn ${live.status}`, live.error || '');
+        break;
+      }
+      case 'thread/status/changed': {
+        const statusType = params.status?.type || params.status;
+        if (Array.isArray(params.status?.activeFlags)) {
+          live.activeFlags = params.status.activeFlags;
+        }
+        if (typeof statusType === 'string') {
+          if (statusType === 'active' && live.status === 'idle') {
+            live.status = 'inProgress';
+          }
+          this._pushEvent(live, `Thread status: ${statusType}`, live.activeFlags?.join(', ') || '');
+        }
+        break;
+      }
+      case 'turn/plan/updated': {
+        if (Array.isArray(params.plan)) {
+          live.planSteps = params.plan.map((s) => ({
+            step: s.step || '',
+            status: s.status || 'pending',
+          }));
+        }
+        this._pushEvent(live, 'Plan updated', params.explanation || `${live.planSteps.length} steps`);
+        break;
+      }
+      case 'serverRequest/resolved': {
+        if (params.requestId !== undefined) {
+          this.pendingApprovals.delete(String(params.requestId));
+        }
+        break;
+      }
+      case 'item/agentMessage/delta': {
+        live.agentMessage = appendCapped(live.agentMessage, params.delta || '', 16000);
+        break;
+      }
+      case 'item/reasoning/summaryTextDelta':
+      case 'item/reasoning/textDelta': {
+        live.reasoning = appendCapped(live.reasoning, params.delta || '', 6000);
+        break;
+      }
+      case 'item/commandExecution/outputDelta':
+      case 'command/exec/outputDelta': {
+        live.commandOutput = appendCapped(live.commandOutput, params.delta || '', 8000);
+        break;
+      }
+      case 'turn/diff/updated': {
+        if (typeof params.diff === 'string') {
+          live.diff = params.diff.slice(0, 24000);
+        }
+        this._pushEvent(live, 'Diff updated');
+        break;
+      }
+      case 'item/started': {
+        const item = params.item;
+        if (item?.type === 'commandExecution') {
+          live.activeCommand = item.command || '';
+          live.commandOutput = '';
+          this._pushEvent(live, 'Command started', item.command || '');
+        } else if (item?.type === 'fileChange') {
+          const files = (item.changes || []).map((c) => c.path).filter(Boolean).join(', ');
+          this._pushEvent(live, 'Editing files', files);
+        } else if (item?.type === 'mcpToolCall') {
+          this._pushEvent(live, 'MCP tool', `${item.server || ''}/${item.tool || ''}`);
+        }
+        break;
+      }
+      case 'item/completed': {
+        const item = params.item;
+        if (item?.type === 'agentMessage' && item.text) {
+          live.agentMessage = item.text.slice(0, 16000);
+        } else if (item?.type === 'commandExecution') {
+          const exitInfo = item.exitCode !== null && item.exitCode !== undefined ? ` (exit ${item.exitCode})` : '';
+          this._pushEvent(live, `Command finished${exitInfo}`, item.command || '');
+        } else if (item?.type === 'fileChange') {
+          const files = (item.changes || []).map((c) => c.path).filter(Boolean).join(', ');
+          this._pushEvent(live, `Files changed (${item.status || 'done'})`, files);
+        }
+        break;
+      }
+      case 'error': {
+        const msg = params.error?.message || params.message || JSON.stringify(params);
+        live.error = msg;
+        this._pushEvent(live, 'Error', msg);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  _handleServerRequest(id, method, params = {}) {
+    if (
+      method === 'item/commandExecution/requestApproval' ||
+      method === 'item/fileChange/requestApproval'
+    ) {
+      const threadId = params.threadId || '';
+      const approval = {
+        requestId: String(id),
+        rawId: id,
+        method,
+        kind: method === 'item/fileChange/requestApproval' ? 'fileChange' : 'command',
+        threadId,
+        turnId: params.turnId || '',
+        itemId: params.itemId || '',
+        command: params.command || '',
+        cwd: params.cwd || '',
+        reason: params.reason || '',
+        grantRoot: params.grantRoot || '',
+        receivedAt: Date.now(),
+      };
+      this.pendingApprovals.set(String(id), approval);
+      if (threadId) {
+        const live = this._getOrCreateLive(threadId);
+        this._pushEvent(
+          live,
+          approval.kind === 'fileChange' ? 'Approval needed (file)' : 'Approval needed (cmd)',
+          approval.command || approval.reason || approval.grantRoot || ''
+        );
+      }
+    }
+  }
+
+  respondApproval({ requestId, decision }) {
+    const key = String(requestId || '');
+    const approval = this.pendingApprovals.get(key);
+    if (!approval) {
+      throw new Error('Approval request not found or already resolved.');
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Not connected to codex app-server.');
+    }
+    const allowed = ['accept', 'acceptForSession', 'decline', 'cancel'];
+    if (!allowed.includes(decision)) {
+      throw new Error(`Unsupported decision: ${decision}`);
+    }
+    this.ws.send(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: approval.rawId,
+        result: { decision },
+      })
+    );
+    this.pendingApprovals.delete(key);
+    if (approval.threadId) {
+      const live = this._getOrCreateLive(approval.threadId);
+      this._pushEvent(live, `Approval: ${decision}`, approval.command || approval.reason || '');
+    }
+    return { ok: true, requestId: key, decision };
+  }
+
+  _tryConnectOnce(timeoutMs = 2000) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const sock = new WebSocket(this.wsUrl);
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try { sock.close(); } catch {}
+          reject(new Error(`WebSocket connect timeout (${this.wsUrl})`));
+        }
+      }, timeoutMs);
+
+      sock.addEventListener('open', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(sock);
+        }
+      });
+      sock.addEventListener('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(err?.message || `WebSocket connection failed (${this.wsUrl})`));
+        }
+      });
+    });
+  }
+
+  _attachSocket(sock) {
+    this.ws = sock;
+    this.connected = true;
+    this.lastError = null;
+
+    sock.addEventListener('message', (event) => {
+      const raw = typeof event.data === 'string' ? event.data : String(event.data || '');
+      for (const line of raw.split('\n').filter(Boolean)) {
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.id !== undefined && msg.method === undefined && this.pending.has(msg.id)) {
+          const entry = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          } else {
+            entry.resolve(msg.result);
+          }
+        } else if (msg.method && msg.id === undefined) {
+          this._handleNotification(msg.method, msg.params);
+        } else if (msg.method && msg.id !== undefined) {
+          this._handleServerRequest(msg.id, msg.method, msg.params);
+        }
+      }
+    });
+
+    sock.addEventListener('close', () => {
+      if (this.ws === sock) {
+        this.ws = null;
+        this.connected = false;
+        this.pendingApprovals.clear();
+        for (const [, entry] of this.pending) {
+          entry.reject(new Error('WebSocket connection closed'));
+        }
+        this.pending.clear();
+      }
+    });
+
+    sock.addEventListener('error', (err) => {
+      this.lastError = err?.message || 'WebSocket error';
+    });
+  }
+
+  _spawnDetachedAppServer() {
+    if (process.platform === 'win32') {
+      const { exe, prefixArgs } = resolveCodexBinaryWin32(this._dataPath('resolved-binary.json'));
+      const allArgs = [...prefixArgs, 'app-server', '--listen', this.wsUrl];
+      const argArrayLiteral = `@(${allArgs.map(psSingleQuote).join(', ')})`;
+      const psCmd = `Start-Process -FilePath ${psSingleQuote(exe)} -ArgumentList ${argArrayLiteral} -WindowStyle Hidden`;
+      // Launch PowerShell with detached:false + windowsHide:true so NO console window flashes;
+      // Start-Process spawns codex.exe detached and completely hidden.
+      const launcher = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psCmd],
+        {
+          detached: false,
+          stdio: 'ignore',
+          windowsHide: true,
+        }
+      );
+      launcher.unref();
+      return;
+    }
+
+    const { exe } = resolveCodexBinaryPosix(this._dataPath('resolved-binary.json'));
+    const child = spawn(exe, ['app-server', '--listen', this.wsUrl], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  }
+
+  async ensureConnected({ autoStart = true } = {}) {
+    if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.getHealth();
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    this.connectPromise = (async () => {
+      try {
+        let sock;
+        try {
+          sock = await this._tryConnectOnce(600);
+        } catch (firstErr) {
+          if (!autoStart) {
+            this.lastError = firstErr.message;
+            throw firstErr;
+          }
+          this._spawnDetachedAppServer();
+          const deadline = Date.now() + 18000;
+          let lastErr = firstErr;
+          while (Date.now() < deadline) {
+            await sleep(180);
+            try {
+              sock = await this._tryConnectOnce(600);
+              break;
+            } catch (e) {
+              lastErr = e;
+            }
+          }
+          if (!sock) {
+            this.lastError = lastErr.message;
+            throw new Error(`Failed to start or connect to codex app-server at ${this.wsUrl}: ${lastErr.message}`);
+          }
+        }
+
+        this._attachSocket(sock);
+
+        const initRes = await this._rpcRaw('initialize', {
+          clientInfo: {
+            name: 'antigravity-codex-bridge',
+            title: 'Antigravity Codex Bridge',
+            version: '1.0.0',
+          },
+          capabilities: { experimentalApi: true },
+        }, 12000);
+        this.serverInfo = initRes;
+        this._notifyRaw('initialized', {});
+        return this.getHealth();
+      } finally {
+        this.connectPromise = null;
+      }
+    })();
+
+    return this.connectPromise;
+  }
+
+  _notifyRaw(method, params = {}) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Not connected to codex app-server');
+    }
+    this.ws.send(JSON.stringify({ jsonrpc: '2.0', method, params }));
+  }
+
+  _rpcRaw(method, params = {}, timeoutMs = 20000) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('Not connected to codex app-server'));
+    }
+    const id = this.nextRpcId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`RPC timeout (${timeoutMs}ms) for ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      this.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    });
+  }
+
+  async rpc(method, params = {}, timeoutMs = 25000) {
+    await this.ensureConnected({ autoStart: true });
+    return this._rpcRaw(method, params, timeoutMs);
+  }
+
+  async listModels({ forceRefresh = false } = {}) {
+    const CACHE_TTL_MS = 10 * 60 * 1000;
+    const isFresh = this.modelsCache.length > 0 && Date.now() - this.modelsFetchedAt < CACHE_TTL_MS;
+    if (!forceRefresh && isFresh) {
+      return this.modelsCache;
+    }
+
+    const fetchNow = async () => {
+      const res = await this.rpc('model/list', { includeHidden: false });
+      const rawList = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : [];
+      const normalized = rawList.map((m) => {
+        const serviceTiers = Array.isArray(m.serviceTiers) ? m.serviceTiers : [];
+        const additionalSpeedTiers = Array.isArray(m.additionalSpeedTiers) ? m.additionalSpeedTiers : [];
+        const fastTierObj = serviceTiers.find((t) => /fast|priority/i.test(t.id || t.name || ''))
+          || serviceTiers.find((t) => t.id && t.id !== m.defaultServiceTier && t.id !== 'default' && t.id !== 'flex');
+        const fastTierId = fastTierObj?.id
+          || additionalSpeedTiers.find((id) => /fast|priority/i.test(id))
+          || additionalSpeedTiers[0]
+          || 'fast';
+        const fastTierLabel = fastTierObj?.name || (fastTierObj ? fastTierObj.id : 'Fast');
+        const fastTierDescription = fastTierObj?.description || 'Faster token generation (serviceTier: fast)';
+
+        return {
+          id: m.id || m.model,
+          model: m.model || m.id,
+          displayName: m.displayName || m.id || m.model,
+          description: m.description || '',
+          isDefault: Boolean(m.isDefault),
+          defaultReasoningEffort: m.defaultReasoningEffort || 'medium',
+          supportedReasoningEfforts: Array.isArray(m.supportedReasoningEfforts)
+            ? m.supportedReasoningEfforts.map((opt) =>
+                typeof opt === 'string'
+                  ? { reasoningEffort: opt, description: '' }
+                  : { reasoningEffort: opt.reasoningEffort, description: opt.description || '' }
+              )
+            : [],
+          serviceTiers,
+          defaultServiceTier: m.defaultServiceTier || null,
+          fastTierId,
+          fastTierLabel,
+          fastTierDescription,
+        };
+      });
+      if (normalized.length > 0) {
+        this.modelsCache = normalized;
+        this.modelsFetchedAt = Date.now();
+        this._writeJson('models-cache.json', normalized);
+      }
+      return this.modelsCache;
+    };
+
+    // Stale-while-revalidate: if we have disk-cached models and aren't forcing refresh,
+    // return immediately (0ms) and refresh in the background!
+    if (!forceRefresh && this.modelsCache.length > 0) {
+      if (!this.modelsFetchPromise) {
+        this.modelsFetchPromise = fetchNow().catch(() => this.modelsCache).finally(() => {
+          this.modelsFetchPromise = null;
+        });
+      }
+      return this.modelsCache;
+    }
+
+    if (!this.modelsFetchPromise) {
+      this.modelsFetchPromise = fetchNow().finally(() => {
+        this.modelsFetchPromise = null;
+      });
+    }
+    return this.modelsFetchPromise;
+  }
+
+  async listThreads({ cwd = '', searchTerm = '', limit = 50, useStateDbOnly = true } = {}) {
+    const normalizedCwd = cwd && cwd.trim() ? path.resolve(cwd.trim()) : '';
+    const params = {
+      limit,
+      sortKey: 'updated_at',
+      sortDirection: 'desc',
+      archived: false,
+      useStateDbOnly,
+    };
+    if (normalizedCwd) params.cwd = normalizedCwd;
+    if (searchTerm && searchTerm.trim()) params.searchTerm = searchTerm.trim();
+
+    const res = await this.rpc('thread/list', params);
+    const rawList = Array.isArray(res?.data) ? res.data : Array.isArray(res?.threads) ? res.threads : [];
+    return rawList.map((t) => ({
+      id: t.id,
+      cwd: t.cwd || '',
+      name: t.name || t.preview?.slice(0, 64) || '(Untitled thread)',
+      preview: (t.preview || '').slice(0, 140),
+      updatedAt: t.updatedAt || t.createdAt || 0,
+      status: typeof t.status === 'string' ? t.status : t.status?.type || 'idle',
+      gitBranch: t.gitInfo?.branch || null,
+    }));
+  }
+
+  async listRecentWorkspaces({ useStateDbOnly = true } = {}) {
+    const allThreads = await this.listThreads({ limit: 80, useStateDbOnly });
+    const counts = new Map();
+    const lastSeen = new Map();
+    for (const t of allThreads) {
+      if (!t.cwd) continue;
+      counts.set(t.cwd, (counts.get(t.cwd) || 0) + 1);
+      lastSeen.set(t.cwd, Math.max(lastSeen.get(t.cwd) || 0, t.updatedAt || 0));
+    }
+    const workspaces = [...counts.keys()]
+      .sort((a, b) => (lastSeen.get(b) || 0) - (lastSeen.get(a) || 0))
+      .map((cwd) => ({
+        cwd,
+        threadCount: counts.get(cwd) || 0,
+        lastUsedAt: lastSeen.get(cwd) || 0,
+      }));
+    return { workspaces, allThreads };
+  }
+
+  async warmup() {
+    try {
+      await this.ensureConnected({ autoStart: true });
+      await Promise.all([
+        this.listModels({ forceRefresh: true }).catch(() => {}),
+        this.listRecentWorkspaces({ useStateDbOnly: true }).catch(() => {}),
+      ]);
+    } catch {
+      // Warmup is best-effort; explicit tool calls handle errors gracefully.
+    }
+  }
+
+  async readThread(threadId, includeTurns = true) {
+    return this.rpc('thread/read', { threadId, includeTurns });
+  }
+
+  async dispatchTask({
+    sessionKey = 'default',
+    cwd,
+    mode = 'new',
+    threadId = '',
+    model = '',
+    effort = '',
+    fastMode = false,
+    autoReview = true,
+    serviceTier = null,
+    sandbox = 'workspace-write',
+    approvalPolicy = 'on-request',
+    prompt,
+  }) {
+    if (!prompt || !prompt.trim()) {
+      throw new Error('Prompt/plan cannot be empty.');
+    }
+    if (!cwd || !cwd.trim()) {
+      throw new Error('Workspace directory (cwd) is required.');
+    }
+
+    await this.ensureConnected({ autoStart: true });
+    if (this.modelsCache.length === 0) {
+      await this.listModels().catch(() => {});
+    }
+
+    const cleanCwd = cwd.trim();
+    const chosenModelObj = this.modelsCache.find((m) => m.id === model || m.model === model)
+      || this.modelsCache.find((m) => m.isDefault)
+      || this.modelsCache[0];
+    const resolvedModel = model || chosenModelObj?.model || null;
+    const resolvedEffort = effort || chosenModelObj?.defaultReasoningEffort || null;
+
+    let resolvedServiceTier = serviceTier;
+    if (resolvedServiceTier === null || resolvedServiceTier === undefined) {
+      if (fastMode) {
+        resolvedServiceTier = chosenModelObj?.fastTierId || 'fast';
+      } else {
+        resolvedServiceTier = null;
+      }
+    }
+
+    let targetThreadId = threadId?.trim() || '';
+    if (mode === 'resume' && targetThreadId) {
+      const resumeRes = await this.rpc('thread/resume', {
+        threadId: targetThreadId,
+        cwd: cleanCwd,
+        model: resolvedModel,
+        serviceTier: resolvedServiceTier,
+        approvalPolicy,
+        sandbox,
+      });
+      targetThreadId = resumeRes?.thread?.id || targetThreadId;
+    } else {
+      const startRes = await this.rpc('thread/start', {
+        cwd: cleanCwd,
+        model: resolvedModel,
+        serviceTier: resolvedServiceTier,
+        approvalPolicy,
+        sandbox,
+      });
+      targetThreadId = startRes?.thread?.id;
+      if (!targetThreadId) {
+        throw new Error('thread/start did not return a thread id');
+      }
+    }
+
+    const live = this._getOrCreateLive(targetThreadId);
+    live.status = 'inProgress';
+    live.startedAt = Date.now();
+    live.completedAt = null;
+    live.error = null;
+    live.agentMessage = '';
+    live.reasoning = '';
+    live.commandOutput = '';
+    live.diff = '';
+    live.events = [];
+    this._pushEvent(live, 'Dispatched to Codex', `${resolvedModel || 'default'} / ${resolvedEffort || 'default'}${resolvedServiceTier ? ` / ${resolvedServiceTier}` : ''}`);
+
+    const sandboxPolicy = buildSandboxPolicy(sandbox, cleanCwd);
+    const turnRes = await this.rpc('turn/start', {
+      threadId: targetThreadId,
+      input: [{ type: 'text', text: prompt.trim(), text_elements: [] }],
+      cwd: cleanCwd,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      serviceTier: resolvedServiceTier,
+      approvalPolicy,
+      sandboxPolicy,
+    });
+
+    const turnId = turnRes?.turn?.id || null;
+    live.turnId = turnId;
+
+    const record = {
+      sessionKey: this._sanitizeSessionKey(sessionKey),
+      threadId: targetThreadId,
+      turnId,
+      cwd: cleanCwd,
+      mode,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      fastMode: Boolean(fastMode),
+      autoReview: Boolean(autoReview),
+      reviewNotifiedAt: null,
+      serviceTier: resolvedServiceTier,
+      sandbox,
+      approvalPolicy,
+      dispatchedAt: Date.now(),
+    };
+    this.lastDispatch = record;
+    this._writeJson('last-dispatch.json', record);
+    this._writeSessionRecord(sessionKey, { lastDispatch: record });
+    this.savePrefs(
+      {
+        cwd: cleanCwd,
+        // Once a conversation has started a Codex thread, default subsequent opens to resume it.
+        mode: 'resume',
+        threadId: targetThreadId,
+        model: resolvedModel || '',
+        effort: resolvedEffort || '',
+        fastMode: Boolean(fastMode),
+        autoReview: Boolean(autoReview),
+        sandbox,
+        approvalPolicy,
+      },
+      sessionKey
+    );
+
+    return record;
+  }
+
+  claimAutoReview({ sessionKey = 'default', threadId = '', turnId = '' } = {}) {
+    const rec = this._readSessionRecord(sessionKey);
+    const dispatch = rec.lastDispatch;
+    if (!dispatch) return { claimed: false, reason: 'no_dispatch' };
+    if (threadId && dispatch.threadId !== threadId) {
+      return { claimed: false, reason: 'thread_mismatch' };
+    }
+    if (turnId && dispatch.turnId && dispatch.turnId !== turnId) {
+      return { claimed: false, reason: 'turn_mismatch' };
+    }
+    if (dispatch.reviewNotifiedAt) {
+      return { claimed: false, reason: 'already_notified', reviewNotifiedAt: dispatch.reviewNotifiedAt };
+    }
+    const now = Date.now();
+    const updatedDispatch = { ...dispatch, reviewNotifiedAt: now };
+    this._writeSessionRecord(sessionKey, { lastDispatch: updatedDispatch });
+    if (this.lastDispatch && this.lastDispatch.threadId === updatedDispatch.threadId && this.lastDispatch.turnId === updatedDispatch.turnId) {
+      this.lastDispatch = updatedDispatch;
+      this._writeJson('last-dispatch.json', updatedDispatch);
+    }
+    return { claimed: true, reviewNotifiedAt: now, lastDispatch: updatedDispatch };
+  }
+
+  async interruptTurn(threadId, turnId) {
+    if (!threadId || !turnId) {
+      throw new Error('threadId and turnId are required to interrupt.');
+    }
+    await this.rpc('turn/interrupt', { threadId, turnId });
+    const live = this._getOrCreateLive(threadId);
+    live.status = 'interrupted';
+    live.completedAt = Date.now();
+    this._pushEvent(live, 'Interrupt requested');
+    return { ok: true, threadId, turnId };
+  }
+
+  _formatTimelineItem(item) {
+    if (!item || typeof item !== 'object') return null;
+    switch (item.type) {
+      case 'agentMessage':
+        if (!item.text) return null;
+        return {
+          id: item.id || '',
+          type: 'message',
+          text: String(item.text).slice(0, 6000),
+          phase: item.phase || null,
+        };
+      case 'reasoning': {
+        const summary = Array.isArray(item.summary) ? item.summary.filter(Boolean).join('\n') : '';
+        const content = Array.isArray(item.content) ? item.content.filter(Boolean).join('\n') : '';
+        const text = summary || content;
+        if (!text) return null;
+        return {
+          id: item.id || '',
+          type: 'reasoning',
+          text: text.slice(0, 3000),
+        };
+      }
+      case 'plan':
+        if (!item.text) return null;
+        return {
+          id: item.id || '',
+          type: 'plan',
+          text: String(item.text).slice(0, 4000),
+        };
+      case 'commandExecution':
+        return {
+          id: item.id || '',
+          type: 'command',
+          command: String(item.command || '').slice(0, 800),
+          cwd: item.cwd || '',
+          status: item.status || 'completed',
+          exitCode: item.exitCode ?? null,
+          durationMs: item.durationMs ?? null,
+          output: item.aggregatedOutput ? String(item.aggregatedOutput).slice(-2000) : '',
+        };
+      case 'fileChange':
+        return {
+          id: item.id || '',
+          type: 'fileChange',
+          status: item.status || 'completed',
+          files: Array.isArray(item.changes)
+            ? item.changes.map((c) => ({
+                path: c.path || '',
+                kind: typeof c.kind === 'string' ? c.kind : c.kind?.type || 'update',
+                diff: c.diff ? String(c.diff).slice(0, 3000) : '',
+              }))
+            : [],
+        };
+      case 'mcpToolCall':
+        return {
+          id: item.id || '',
+          type: 'tool',
+          name: `${item.server || 'mcp'}/${item.tool || 'call'}`,
+          status: item.status || 'completed',
+          durationMs: item.durationMs ?? null,
+        };
+      case 'dynamicToolCall':
+        return {
+          id: item.id || '',
+          type: 'tool',
+          name: item.tool || 'tool',
+          status: item.status || 'completed',
+          durationMs: item.durationMs ?? null,
+        };
+      case 'webSearch':
+        return {
+          id: item.id || '',
+          type: 'tool',
+          name: `webSearch: ${item.query || ''}`.slice(0, 200),
+          status: 'completed',
+          durationMs: null,
+        };
+      default:
+        return null;
+    }
+  }
+
+  async getLiveStatus(threadId, sessionKey = 'default') {
+    const sessionDispatch = this.getLastDispatch(sessionKey);
+    const effectiveDispatch = sessionDispatch || (sessionKey === 'default' ? this.lastDispatch : null);
+    const targetId = (threadId && threadId.trim()) || effectiveDispatch?.threadId || '';
+    if (!targetId) {
+      return { hasActive: false, lastDispatch: effectiveDispatch };
+    }
+    const live = this._getOrCreateLive(targetId);
+
+    // Sync with authoritative thread/read when connected so full step-by-step items
+    // are always visible even across MCP reloads or conversation switches.
+    let threadName = '';
+    let threadCwd = effectiveDispatch?.cwd || '';
+    let threadStatusType = '';
+    let turnCount = 0;
+    if (this.connected) {
+      try {
+        const readRes = await this.readThread(targetId, true);
+        const thread = readRes?.thread;
+        if (thread) {
+          threadName = thread.name || thread.preview?.slice(0, 80) || '';
+          threadCwd = thread.cwd || threadCwd;
+          if (typeof thread.status === 'string') {
+            threadStatusType = thread.status;
+          } else if (thread.status && typeof thread.status === 'object') {
+            threadStatusType = thread.status.type || '';
+            live.activeFlags = Array.isArray(thread.status.activeFlags) ? thread.status.activeFlags : [];
+          }
+          const turns = Array.isArray(thread.turns) ? thread.turns : [];
+          turnCount = turns.length;
+          const lastTurn = turns[turns.length - 1];
+          if (lastTurn) {
+            if (lastTurn.id) live.turnId = lastTurn.id;
+            if (lastTurn.status) live.status = lastTurn.status;
+            if (lastTurn.startedAt && !live.startedAt) {
+              live.startedAt = lastTurn.startedAt * 1000;
+            }
+            if (lastTurn.completedAt) {
+              live.completedAt = lastTurn.completedAt * 1000;
+            }
+            if (lastTurn.error?.message) {
+              live.error = lastTurn.error.message;
+            }
+            const items = Array.isArray(lastTurn.items) ? lastTurn.items : [];
+            const timeline = [];
+            const changedFiles = [];
+            const agentMsgs = [];
+            for (const item of items) {
+              const formatted = this._formatTimelineItem(item);
+              if (formatted) timeline.push(formatted);
+              if (item.type === 'agentMessage' && item.text) {
+                agentMsgs.push(item.text);
+              }
+              if (item.type === 'fileChange' && Array.isArray(item.changes)) {
+                for (const ch of item.changes) {
+                  if (ch.path && !changedFiles.includes(ch.path)) changedFiles.push(ch.path);
+                }
+              }
+            }
+            live.timeline = timeline.slice(-60);
+            live.changedFiles = changedFiles;
+            if (agentMsgs.length > 0) {
+              const joined = agentMsgs.join('\n\n').slice(-12000);
+              if (!live.agentMessage || live.status !== 'inProgress') {
+                live.agentMessage = joined;
+              }
+            }
+          }
+        }
+      } catch {
+        // Keep cached live state if thread/read is temporarily unavailable.
+      }
+    }
+
+    const approvals = [...this.pendingApprovals.values()]
+      .filter((a) => !a.threadId || a.threadId === targetId)
+      .map(({ rawId: _raw, ...pub }) => pub);
+
+    return {
+      hasActive: true,
+      lastDispatch: effectiveDispatch,
+      live: {
+        threadId: live.threadId,
+        threadName,
+        cwd: threadCwd,
+        threadStatus: threadStatusType,
+        activeFlags: live.activeFlags || [],
+        turnCount,
+        turnId: live.turnId,
+        status: live.status,
+        startedAt: live.startedAt,
+        completedAt: live.completedAt,
+        agentMessage: live.agentMessage,
+        reasoning: live.reasoning,
+        activeCommand: live.activeCommand || '',
+        commandOutput: live.commandOutput,
+        planSteps: live.planSteps || [],
+        diff: live.diff,
+        timeline: live.timeline || [],
+        changedFiles: live.changedFiles || [],
+        events: live.events,
+        pendingApprovals: approvals,
+        error: live.error,
+      },
+    };
+  }
+}

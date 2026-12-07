@@ -1,0 +1,13 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "description": "Interactive Codex App Server bridge for Antigravity: select workspace, thread (new or resume), model, reasoning effort, and fast mode, then dispatch plans with real-time process view, in-panel approvals, and auto-review.",
+  "version": "1.2.0",
+  "repository": "https://github.com/ChaojunM/antigravity-codex-bridge",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Codex Bridge 控制台，帮我把当前方案派发给 Codex 实现",
+    "先帮我设计这个功能的实现方案，确认后通过 Codex Bridge 交给 Codex 写代码",
+    "检查刚才 Codex 在当前项目的实现进度，并对 git diff 做完整 Code Review"
+  ]
+}
