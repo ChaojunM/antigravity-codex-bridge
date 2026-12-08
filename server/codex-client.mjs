@@ -291,16 +291,17 @@ export class CodexAppServerClient {
 
   _readSessionRecord(sessionKey) {
     const safeKey = this._sanitizeSessionKey(sessionKey);
-    const existing = this._readJson(this._sessionFile(safeKey), null);
-    if (existing) return existing;
     if (safeKey === 'default') {
+      // Never inherit another conversation's threadId/lastDispatch into the anonymous 'default' entrypoint.
       return {
         sessionKey: 'default',
-        prefs: this._readJson('prefs.json', null),
-        draft: this._readJson('draft.json', null),
-        lastDispatch: this._readJson('last-dispatch.json', null),
+        prefs: null,
+        draft: null,
+        lastDispatch: null,
       };
     }
+    const existing = this._readJson(this._sessionFile(safeKey), null);
+    if (existing) return existing;
     return {
       sessionKey: safeKey,
       prefs: null,
@@ -311,6 +312,15 @@ export class CodexAppServerClient {
 
   _writeSessionRecord(sessionKey, patch) {
     const safeKey = this._sanitizeSessionKey(sessionKey);
+    if (safeKey === 'default') {
+      return {
+        sessionKey: 'default',
+        prefs: patch.prefs ?? null,
+        draft: patch.draft ?? null,
+        lastDispatch: patch.lastDispatch ?? null,
+        updatedAt: Date.now(),
+      };
+    }
     const current = this._readSessionRecord(safeKey);
     const next = {
       ...current,
@@ -369,19 +379,14 @@ export class CodexAppServerClient {
   savePrefs(partial, sessionKey = 'default') {
     const merged = { ...this.getPrefs(sessionKey), ...partial };
     this._writeSessionRecord(sessionKey, { prefs: merged });
-    // Also remember model/effort/fastMode/sandbox/approvalPolicy as global defaults for future new conversations.
-    const globalPrev = this._readJson('prefs.json', {});
+    // Only remember model/execution defaults globally; NEVER leak cwd, mode, or threadId across conversations.
     this._writeJson('prefs.json', {
-      ...globalPrev,
       model: merged.model,
       effort: merged.effort,
       fastMode: merged.fastMode,
       autoReview: merged.autoReview,
       sandbox: merged.sandbox,
       approvalPolicy: merged.approvalPolicy,
-      ...(this._sanitizeSessionKey(sessionKey) === 'default'
-        ? { cwd: merged.cwd, mode: merged.mode, threadId: merged.threadId }
-        : {}),
     });
     return merged;
   }
@@ -406,9 +411,6 @@ export class CodexAppServerClient {
       updatedAt: Date.now(),
     };
     this._writeSessionRecord(sessionKey, { draft: merged });
-    if (this._sanitizeSessionKey(sessionKey) === 'default') {
-      this._writeJson('draft.json', merged);
-    }
     return merged;
   }
 
@@ -1219,17 +1221,16 @@ export class CodexAppServerClient {
 
   async getLiveStatus(threadId, sessionKey = 'default') {
     const sessionDispatch = this.getLastDispatch(sessionKey);
-    const effectiveDispatch = sessionDispatch || (sessionKey === 'default' ? this.lastDispatch : null);
-    const targetId = (threadId && threadId.trim()) || effectiveDispatch?.threadId || '';
+    const targetId = (threadId && threadId.trim()) || sessionDispatch?.threadId || '';
     if (!targetId) {
-      return { hasActive: false, lastDispatch: effectiveDispatch };
+      return { hasActive: false, lastDispatch: sessionDispatch };
     }
     const live = this._getOrCreateLive(targetId);
 
     // Sync with authoritative thread/read when connected so full step-by-step items
     // are always visible even across MCP reloads or conversation switches.
     let threadName = '';
-    let threadCwd = effectiveDispatch?.cwd || '';
+    let threadCwd = sessionDispatch?.cwd || '';
     let threadStatusType = '';
     let turnCount = 0;
     if (this.connected) {
@@ -1297,7 +1298,7 @@ export class CodexAppServerClient {
 
     return {
       hasActive: true,
-      lastDispatch: effectiveDispatch,
+      lastDispatch: sessionDispatch,
       live: {
         threadId: live.threadId,
         threadName,

@@ -384,26 +384,37 @@ function isWaitingApproval(): boolean {
 }
 
 function syncFormFromState(nextState: ConsoleState, preserveUserPrompt = false) {
+  const prevKey = activeSessionKey;
   state = nextState;
   if (nextState.sessionKey) {
     activeSessionKey = nextState.sessionKey;
   }
+  const switchedSession = prevKey !== activeSessionKey;
+  if (switchedSession) {
+    watchThreadId = '';
+    activeView = 'config';
+    userPinnedView = false;
+    notice = '';
+    errorBanner = '';
+  }
+
   const prefs = nextState.prefs || ({} as ConsoleState['prefs']);
   const draft = nextState.draft || ({} as ConsoleState['draft']);
 
   const suggestedCwd = prefs.cwd || nextState.effectiveCwd || draft.cwd || nextState.workspaces?.[0]?.cwd || '';
-  if (!form.cwd || !preserveUserPrompt) {
+  if (!form.cwd || !preserveUserPrompt || switchedSession) {
     form.cwd = suggestedCwd;
   }
 
-  if (!preserveUserPrompt) {
-    const dispatchedThreadId = nextState.liveStatus?.lastDispatch?.threadId || '';
-    const boundThreadId = dispatchedThreadId || prefs.threadId || draft.threadId || '';
+  if (!preserveUserPrompt || switchedSession) {
+    const isNamedSession = activeSessionKey !== 'default';
+    const dispatchedThreadId = isNamedSession ? nextState.liveStatus?.lastDispatch?.threadId || '' : '';
+    const boundThreadId = isNamedSession ? dispatchedThreadId || prefs.threadId || draft.threadId || '' : '';
     if (boundThreadId) {
       form.mode = 'resume';
       form.threadId = boundThreadId;
     } else {
-      form.mode = prefs.mode || 'new';
+      form.mode = 'new';
       form.threadId = '';
     }
   }
@@ -443,8 +454,12 @@ function syncFormFromState(nextState: ConsoleState, preserveUserPrompt = false) 
     }
   }
 
-  if (nextState.liveStatus?.live?.threadId && !watchThreadId) {
-    watchThreadId = nextState.liveStatus.live.threadId;
+  if (nextState.liveStatus?.live?.threadId) {
+    if (!watchThreadId || switchedSession) {
+      watchThreadId = nextState.liveStatus.live.threadId;
+    }
+  } else if (switchedSession || !preserveUserPrompt) {
+    watchThreadId = '';
   }
 
   // If a task is actively running or waiting for approval and user hasn't manually pinned Config tab,
@@ -1618,9 +1633,19 @@ function bindEvents() {
 app.ontoolinput = ({ arguments: args }) => {
   if (args && typeof args === 'object') {
     const a = args as Record<string, any>;
-    const incomingKey = String(a.conversationId || a.sessionKey || '').trim();
-    if (incomingKey) {
+    const incomingKey = String(a.conversationId || a.sessionKey || 'default').trim() || 'default';
+    if (incomingKey !== activeSessionKey) {
       activeSessionKey = incomingKey;
+      form.mode = 'new';
+      form.threadId = '';
+      form.title = '';
+      form.prompt = '';
+      form.planFile = '';
+      watchThreadId = '';
+      activeView = 'config';
+      userPinnedView = false;
+      notice = '';
+      errorBanner = '';
     }
     if (a.title) form.title = String(a.title);
     if (a.plan) form.prompt = String(a.plan);

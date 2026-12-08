@@ -366,11 +366,6 @@ async function collectConsoleState({
 
     if (liveRes) {
       liveStatus = liveRes;
-    } else {
-      const activeFallback = allThreads.find((t) => t.status === 'active')?.id || '';
-      if (activeFallback) {
-        liveStatus = await codex.getLiveStatus(activeFallback, sessionKey).catch(() => liveStatus);
-      }
     }
   }
 
