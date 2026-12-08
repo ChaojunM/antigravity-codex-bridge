@@ -91,6 +91,14 @@ interface LiveRun {
 interface ConsoleState {
   generatedAt?: number;
   sessionKey?: string;
+  latestPushedDraft?: {
+    sessionKey: string;
+    title: string;
+    planPreview: string;
+    planFile: string;
+    cwd: string;
+    updatedAt: number;
+  } | null;
   health: {
     wsUrl: string;
     remoteCommand: string;
@@ -153,9 +161,11 @@ let followupText = '';
 let pollTimer: number | null = null;
 let pollInFlight = false;
 let draftSaveTimer: number | null = null;
+const EPHEMERAL_SESSION_KEY = `pane-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
 let autoReviewClaimInFlight = false;
-let activeSessionKey = 'default';
+let activeSessionKey = EPHEMERAL_SESSION_KEY;
 let lastHydratedSessionKey = '';
+let dismissedDraftKey = '';
 const expandedDetailKeys = new Set<string>();
 
 const form = {
@@ -386,7 +396,7 @@ function isWaitingApproval(): boolean {
 function syncFormFromState(nextState: ConsoleState, preserveUserPrompt = false) {
   const prevKey = activeSessionKey;
   state = nextState;
-  if (nextState.sessionKey) {
+  if (nextState.sessionKey && nextState.sessionKey !== 'default') {
     activeSessionKey = nextState.sessionKey;
   }
   const switchedSession = prevKey !== activeSessionKey;
@@ -407,9 +417,9 @@ function syncFormFromState(nextState: ConsoleState, preserveUserPrompt = false) 
   }
 
   if (!preserveUserPrompt || switchedSession) {
-    const isNamedSession = activeSessionKey !== 'default';
-    const dispatchedThreadId = isNamedSession ? nextState.liveStatus?.lastDispatch?.threadId || '' : '';
-    const boundThreadId = isNamedSession ? dispatchedThreadId || prefs.threadId || draft.threadId || '' : '';
+    const isBoundSession = activeSessionKey !== 'default';
+    const dispatchedThreadId = isBoundSession ? nextState.liveStatus?.lastDispatch?.threadId || '' : '';
+    const boundThreadId = isBoundSession ? dispatchedThreadId || prefs.threadId || draft.threadId || '' : '';
     if (boundThreadId) {
       form.mode = 'resume';
       form.threadId = boundThreadId;
@@ -1259,6 +1269,20 @@ function render() {
       ${errorBanner ? `<div class="alert error">${esc(errorBanner)}</div>` : ''}
       ${!errorBanner && health.lastError && !health.connected ? `<div class="alert error">${esc(health.lastError)}</div>` : ''}
       ${notice ? `<div class="alert info">${esc(notice)}</div>` : ''}
+      ${
+        state?.latestPushedDraft &&
+        activeSessionKey.startsWith('pane-') &&
+        dismissedDraftKey !== `${state.latestPushedDraft.sessionKey}:${state.latestPushedDraft.updatedAt}` &&
+        !form.prompt.trim()
+          ? `<div class="alert info row" style="justify-content:space-between; flex-wrap:wrap;">
+               <span>发现 Antigravity 刚推送的方案：<strong>${esc(state.latestPushedDraft.title || state.latestPushedDraft.planPreview || '新方案')}</strong></span>
+               <span class="row">
+                 <button type="button" class="primary btn-mini" id="btn-bind-pushed-draft">载入并绑定对话</button>
+                 <button type="button" class="ghost btn-mini" id="btn-dismiss-pushed-draft">忽略</button>
+               </span>
+             </div>`
+          : ''
+      }
 
       ${
         activeView === 'process'
@@ -1457,6 +1481,18 @@ function render() {
 
 function bindEvents() {
   document.getElementById('btn-copy-remote')?.addEventListener('click', copyRemoteCommand);
+  document.getElementById('btn-bind-pushed-draft')?.addEventListener('click', () => {
+    const pushed = state?.latestPushedDraft;
+    if (!pushed?.sessionKey) return;
+    activeSessionKey = pushed.sessionKey;
+    lastHydratedSessionKey = pushed.sessionKey;
+    void refreshState(false, false);
+  });
+  document.getElementById('btn-dismiss-pushed-draft')?.addEventListener('click', () => {
+    const pushed = state?.latestPushedDraft;
+    if (pushed) dismissedDraftKey = `${pushed.sessionKey}:${pushed.updatedAt}`;
+    render();
+  });
   document.getElementById('btn-start-server')?.addEventListener('click', () => void startServerNow());
   document.getElementById('btn-refresh')?.addEventListener('click', () => void refreshState(true, true, true));
   document.getElementById('btn-dispatch')?.addEventListener('click', () => void dispatchNow());
@@ -1633,7 +1669,8 @@ function bindEvents() {
 app.ontoolinput = ({ arguments: args }) => {
   if (args && typeof args === 'object') {
     const a = args as Record<string, any>;
-    const incomingKey = String(a.conversationId || a.sessionKey || 'default').trim() || 'default';
+    const rawKey = String(a.conversationId || a.sessionKey || '').trim();
+    const incomingKey = rawKey || EPHEMERAL_SESSION_KEY;
     if (incomingKey !== activeSessionKey) {
       activeSessionKey = incomingKey;
       form.mode = 'new';
@@ -1663,7 +1700,10 @@ app.ontoolinput = ({ arguments: args }) => {
 app.ontoolresult = (result) => {
   if (result?.structuredContent) {
     const sc = result.structuredContent as unknown as ConsoleState;
-    const incomingKey = sc.sessionKey || activeSessionKey || 'default';
+    const incomingKey =
+      sc.sessionKey && sc.sessionKey !== 'default'
+        ? sc.sessionKey
+        : activeSessionKey || EPHEMERAL_SESSION_KEY;
     activeSessionKey = incomingKey;
     syncFormFromState(sc, false);
     loading = false;
@@ -1693,7 +1733,7 @@ async function bootstrap() {
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
   const hostConvId = ctx?.conversationId || ctx?.sessionId || '';
-  if (hostConvId && activeSessionKey === 'default') {
+  if (hostConvId && activeSessionKey.startsWith('pane-')) {
     activeSessionKey = String(hostConvId);
   }
 

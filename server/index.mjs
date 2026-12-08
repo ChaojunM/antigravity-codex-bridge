@@ -372,6 +372,7 @@ async function collectConsoleState({
   return {
     generatedAt: Date.now(),
     sessionKey,
+    latestPushedDraft: codex.getLatestPushedDraft(sessionKey),
     health,
     prefs,
     draft,
@@ -463,6 +464,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             },
             sessionKey
           );
+          codex.recordPushedDraft({
+            sessionKey,
+            title: args.title,
+            plan: args.plan,
+            planFile: args.planFile,
+            cwd: args.cwd,
+          });
         }
         // Only seed cwd/threadId into prefs if this conversation has no saved binding yet.
         const existingPrefs = codex.getPrefs(sessionKey);

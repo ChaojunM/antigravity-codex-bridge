@@ -275,6 +275,9 @@ export class CodexAppServerClient {
     this.modelsFetchPromise = null;
     this.liveThreads = new Map();
     this.pendingApprovals = new Map();
+    this.ephemeralSessions = new Map();
+    this.dispatchesByThread = new Map();
+    this.latestPushedDraft = null;
     this.lastDispatch = this._readJson('last-dispatch.json', null);
     fs.mkdirSync(path.join(this.dataDir, 'sessions'), { recursive: true });
   }
@@ -285,6 +288,10 @@ export class CodexAppServerClient {
     return raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96) || 'default';
   }
 
+  _isEphemeralKey(safeKey) {
+    return safeKey === 'default' || safeKey.startsWith('pane-');
+  }
+
   _sessionFile(sessionKey) {
     return path.join('sessions', `${this._sanitizeSessionKey(sessionKey)}.json`);
   }
@@ -292,13 +299,23 @@ export class CodexAppServerClient {
   _readSessionRecord(sessionKey) {
     const safeKey = this._sanitizeSessionKey(sessionKey);
     if (safeKey === 'default') {
-      // Never inherit another conversation's threadId/lastDispatch into the anonymous 'default' entrypoint.
+      // Anonymous 'default' never inherits another conversation's state.
       return {
         sessionKey: 'default',
         prefs: null,
         draft: null,
         lastDispatch: null,
       };
+    }
+    if (safeKey.startsWith('pane-')) {
+      return (
+        this.ephemeralSessions.get(safeKey) || {
+          sessionKey: safeKey,
+          prefs: null,
+          draft: null,
+          lastDispatch: null,
+        }
+      );
     }
     const existing = this._readJson(this._sessionFile(safeKey), null);
     if (existing) return existing;
@@ -328,8 +345,34 @@ export class CodexAppServerClient {
       sessionKey: safeKey,
       updatedAt: Date.now(),
     };
+    if (safeKey.startsWith('pane-')) {
+      this.ephemeralSessions.set(safeKey, next);
+      return next;
+    }
     this._writeJson(this._sessionFile(safeKey), next);
     return next;
+  }
+
+  recordPushedDraft({ sessionKey, title = '', plan = '', planFile = '', cwd = '' }) {
+    const safeKey = this._sanitizeSessionKey(sessionKey);
+    if (this._isEphemeralKey(safeKey)) return;
+    if (!title && !plan && !planFile) return;
+    this.latestPushedDraft = {
+      sessionKey: safeKey,
+      title: String(title || '').slice(0, 120),
+      planPreview: String(plan || '').slice(0, 160),
+      planFile: String(planFile || ''),
+      cwd: String(cwd || ''),
+      updatedAt: Date.now(),
+    };
+  }
+
+  getLatestPushedDraft(forSessionKey = '') {
+    if (!this.latestPushedDraft) return null;
+    // Offer 1-click sync banner for recent drafts pushed within the last 15 minutes.
+    if (Date.now() - this.latestPushedDraft.updatedAt > 15 * 60 * 1000) return null;
+    if (this._sanitizeSessionKey(forSessionKey) === this.latestPushedDraft.sessionKey) return null;
+    return this.latestPushedDraft;
   }
 
   _defaultPrefs() {
@@ -1081,6 +1124,7 @@ export class CodexAppServerClient {
       dispatchedAt: Date.now(),
     };
     this.lastDispatch = record;
+    this.dispatchesByThread.set(targetThreadId, record);
     this._writeJson('last-dispatch.json', record);
     this._writeSessionRecord(sessionKey, { lastDispatch: record });
     this.savePrefs(
@@ -1104,7 +1148,7 @@ export class CodexAppServerClient {
 
   claimAutoReview({ sessionKey = 'default', threadId = '', turnId = '' } = {}) {
     const rec = this._readSessionRecord(sessionKey);
-    const dispatch = rec.lastDispatch;
+    const dispatch = rec.lastDispatch || (threadId ? this.dispatchesByThread.get(threadId) : null);
     if (!dispatch) return { claimed: false, reason: 'no_dispatch' };
     if (threadId && dispatch.threadId !== threadId) {
       return { claimed: false, reason: 'thread_mismatch' };
@@ -1117,7 +1161,10 @@ export class CodexAppServerClient {
     }
     const now = Date.now();
     const updatedDispatch = { ...dispatch, reviewNotifiedAt: now };
-    this._writeSessionRecord(sessionKey, { lastDispatch: updatedDispatch });
+    this.dispatchesByThread.set(updatedDispatch.threadId, updatedDispatch);
+    if (rec.lastDispatch) {
+      this._writeSessionRecord(sessionKey, { lastDispatch: updatedDispatch });
+    }
     if (this.lastDispatch && this.lastDispatch.threadId === updatedDispatch.threadId && this.lastDispatch.turnId === updatedDispatch.turnId) {
       this.lastDispatch = updatedDispatch;
       this._writeJson('last-dispatch.json', updatedDispatch);
@@ -1220,7 +1267,10 @@ export class CodexAppServerClient {
   }
 
   async getLiveStatus(threadId, sessionKey = 'default') {
-    const sessionDispatch = this.getLastDispatch(sessionKey);
+    const sessionDispatch =
+      this.getLastDispatch(sessionKey) ||
+      (threadId && this.dispatchesByThread.get(threadId.trim())) ||
+      null;
     const targetId = (threadId && threadId.trim()) || sessionDispatch?.threadId || '';
     if (!targetId) {
       return { hasActive: false, lastDispatch: sessionDispatch };
