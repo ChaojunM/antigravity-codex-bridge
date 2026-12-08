@@ -737,6 +737,21 @@ async function maybeTriggerAutoReview(source: 'live' | 'catchup') {
   }
 }
 
+function updateProcessTabBadge() {
+  const tabBtn = document.getElementById('tab-process');
+  if (!tabBtn) return;
+  const live = state?.liveStatus?.live;
+  const running = isRunning();
+  const waitingApproval = isWaitingApproval();
+  const dot = waitingApproval
+    ? `<span class="dot pulse" style="color:var(--warning);"></span>`
+    : running
+      ? `<span class="dot pulse" style="color:var(--accent);"></span>`
+      : '';
+  const count = live?.timeline?.length ? ` (${live.timeline.length})` : '';
+  tabBtn.innerHTML = `${dot}实时过程${count}`;
+}
+
 async function pollLiveStatus() {
   const targetId = watchThreadId || state?.liveStatus?.live?.threadId || state?.liveStatus?.lastDispatch?.threadId || '';
   if (pollInFlight || !targetId) return;
@@ -750,7 +765,12 @@ async function pollLiveStatus() {
       state.liveStatus = liveStatus;
       ensurePolling();
       await maybeTriggerAutoReview('live');
-      render();
+      if (activeView === 'config') {
+        // Avoid replacing the Config DOM (and resetting textarea scroll/focus) during background polls.
+        updateProcessTabBadge();
+      } else {
+        render();
+      }
     }
   } catch {
     // Keep polling quietly on transient errors
@@ -1182,6 +1202,21 @@ function render() {
   const root = document.getElementById('root');
   if (!root) return;
 
+  // Snapshot scroll positions, manual textarea height, and focused input state before re-rendering
+  const prevWinScrollY = window.scrollY;
+  const prevPrompt = document.getElementById('txt-prompt') as HTMLTextAreaElement | null;
+  const prevPromptScrollTop = prevPrompt ? prevPrompt.scrollTop : null;
+  const prevPromptHeight = prevPrompt ? prevPrompt.style.height : '';
+  const prevThreadList = document.querySelector('.thread-list') as HTMLElement | null;
+  const prevThreadListScrollTop = prevThreadList ? prevThreadList.scrollTop : null;
+  const activeEl = document.activeElement as (HTMLInputElement | HTMLTextAreaElement | null);
+  const prevFocusId =
+    activeEl && (activeEl.tagName === 'TEXTAREA' || (activeEl.tagName === 'INPUT' && activeEl.type === 'text'))
+      ? activeEl.id
+      : '';
+  const prevSelStart = prevFocusId ? activeEl?.selectionStart ?? null : null;
+  const prevSelEnd = prevFocusId ? activeEl?.selectionEnd ?? null : null;
+
   if (loading && !state) {
     root.innerHTML = `
       <div class="shell">
@@ -1477,6 +1512,34 @@ function render() {
   `;
 
   bindEvents();
+
+  // Restore scroll positions, manual textarea height, and input focus/selection after DOM rebuild
+  const nextPrompt = document.getElementById('txt-prompt') as HTMLTextAreaElement | null;
+  if (nextPrompt) {
+    if (prevPromptHeight) nextPrompt.style.height = prevPromptHeight;
+    if (prevPromptScrollTop !== null) nextPrompt.scrollTop = prevPromptScrollTop;
+  }
+  const nextThreadList = document.querySelector('.thread-list') as HTMLElement | null;
+  if (nextThreadList && prevThreadListScrollTop !== null) {
+    nextThreadList.scrollTop = prevThreadListScrollTop;
+  }
+  if (prevFocusId) {
+    const nextFocusEl = document.getElementById(prevFocusId) as (HTMLInputElement | HTMLTextAreaElement | null);
+    if (nextFocusEl) {
+      nextFocusEl.focus({ preventScroll: true });
+      if (prevSelStart !== null && prevSelEnd !== null && typeof nextFocusEl.setSelectionRange === 'function') {
+        try {
+          nextFocusEl.setSelectionRange(prevSelStart, prevSelEnd);
+        } catch {}
+      }
+      if (prevFocusId === 'txt-prompt' && prevPromptScrollTop !== null) {
+        nextFocusEl.scrollTop = prevPromptScrollTop;
+      }
+    }
+  }
+  if (prevWinScrollY > 0) {
+    window.scrollTo(0, prevWinScrollY);
+  }
 }
 
 function bindEvents() {
