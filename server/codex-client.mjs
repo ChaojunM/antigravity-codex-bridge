@@ -13,20 +13,41 @@ function appendCapped(current, addition, maxChars) {
   return next.slice(next.length - maxChars);
 }
 
-function parseSemverTuple(versionText) {
+function parseSemver(versionText) {
   const match = String(versionText || '').match(/(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
-  if (!match) return [0, 0, 0, 0];
-  const major = Number(match[1]) || 0;
-  const minor = Number(match[2]) || 0;
-  const patch = Number(match[3]) || 0;
-  // Stable releases sort slightly above prereleases of the exact same major.minor.patch
-  const preWeight = match[4] ? 0 : 1;
-  return [major, minor, patch, preWeight];
+  if (!match) return { major: 0, minor: 0, patch: 0, pre: [], raw: '' };
+  const pre = match[4]
+    ? match[4].split('.').map((seg) => (/^\d+$/.test(seg) ? Number(seg) : seg))
+    : [];
+  return {
+    major: Number(match[1]) || 0,
+    minor: Number(match[2]) || 0,
+    patch: Number(match[3]) || 0,
+    pre,
+    raw: match[0],
+  };
 }
 
-function compareSemverTuple(a, b) {
-  for (let i = 0; i < 4; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
+function compareSemver(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  // Stable release (no prerelease) > prerelease of same major.minor.patch
+  if (a.pre.length === 0 && b.pre.length === 0) return 0;
+  if (a.pre.length === 0) return 1;
+  if (b.pre.length === 0) return -1;
+  const len = Math.max(a.pre.length, b.pre.length);
+  for (let i = 0; i < len; i++) {
+    const x = a.pre[i];
+    const y = b.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (typeof x === 'number' && typeof y === 'number') {
+      if (x !== y) return x - y;
+    } else {
+      const cmp = String(x).localeCompare(String(y));
+      if (cmp !== 0) return cmp;
+    }
   }
   return 0;
 }
@@ -39,16 +60,65 @@ function probeCodexVersion(exePath) {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return { ok: true, raw: out.trim(), tuple: parseSemverTuple(out) };
+    return { ok: true, raw: out.trim(), semver: parseSemver(out) };
   } catch {
-    return { ok: false, raw: '', tuple: [0, 0, 0, 0] };
+    return { ok: false, raw: '', semver: parseSemver('') };
   }
 }
 
-function collectWin32CodexCandidates() {
+function buildCandidatesSignature(candidates) {
+  return candidates
+    .map((c) => {
+      try {
+        const st = fs.statSync(c.exe);
+        return `${c.exe}:${Math.floor(st.mtimeMs)}:${st.size}`;
+      } catch {
+        return `${c.exe}:0`;
+      }
+    })
+    .sort()
+    .join('|');
+}
+
+function findWin32DesktopCodexViaAppx() {
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        "(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 3500,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }
+    ).trim();
+    if (out) {
+      const exe = path.join(out, 'app', 'resources', 'codex.exe');
+      if (fs.existsSync(exe)) return exe;
+    }
+  } catch {}
+  return '';
+}
+
+function collectWin32CodexCandidates({ includeAppx = false } = {}) {
   const candidates = [];
-  if (process.env.CODEX_BINARY_PATH && fs.existsSync(process.env.CODEX_BINARY_PATH)) {
-    candidates.push({ exe: process.env.CODEX_BINARY_PATH, priority: 100 });
+  const seen = new Set();
+  const add = (exe, priority) => {
+    const key = exe.toLowerCase();
+    if (seen.has(key)) return;
+    if (fs.existsSync(exe)) {
+      seen.add(key);
+      candidates.push({ exe, priority });
+    }
+  };
+
+  if (process.env.CODEX_BINARY_PATH) {
+    add(process.env.CODEX_BINARY_PATH, 100);
   }
 
   const home = os.homedir();
@@ -57,7 +127,7 @@ function collectWin32CodexCandidates() {
   const vscodeArch = process.arch === 'arm64' ? 'windows-aarch64' : 'windows-x86_64';
   const pkgName = process.arch === 'arm64' ? 'codex-win32-arm64' : 'codex-win32-x64';
 
-  // 1. VS Code / Cursor / Windsurf / Antigravity OpenAI ChatGPT/Codex extensions
+  // 1. VS Code / Cursor OpenAI ChatGPT/Codex extensions
   for (const extRoot of [
     path.join(home, '.vscode', 'extensions'),
     path.join(home, '.cursor', 'extensions'),
@@ -66,8 +136,7 @@ function collectWin32CodexCandidates() {
       if (fs.existsSync(extRoot)) {
         for (const entry of fs.readdirSync(extRoot)) {
           if (/^openai\.chatgpt-/i.test(entry)) {
-            const exe = path.join(extRoot, entry, 'bin', vscodeArch, 'codex.exe');
-            if (fs.existsSync(exe)) candidates.push({ exe, priority: 30 });
+            add(path.join(extRoot, entry, 'bin', vscodeArch, 'codex.exe'), 30);
           }
         }
       }
@@ -76,16 +145,24 @@ function collectWin32CodexCandidates() {
 
   // 2. Codex Desktop App (WindowsApps MSIX package)
   const windowsApps = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsApps');
+  let foundDesktop = false;
   try {
     if (fs.existsSync(windowsApps)) {
       for (const entry of fs.readdirSync(windowsApps)) {
         if (/^OpenAI\.Codex_/i.test(entry)) {
           const exe = path.join(windowsApps, entry, 'app', 'resources', 'codex.exe');
-          if (fs.existsSync(exe)) candidates.push({ exe, priority: 20 });
+          if (fs.existsSync(exe)) {
+            add(exe, 20);
+            foundDesktop = true;
+          }
         }
       }
     }
   } catch {}
+  if (!foundDesktop && includeAppx) {
+    const appxExe = findWin32DesktopCodexViaAppx();
+    if (appxExe) add(appxExe, 20);
+  }
 
   // 3. Global npm @openai/codex binary
   const npmRoot = path.join(appData, 'npm', 'node_modules', '@openai');
@@ -94,27 +171,36 @@ function collectWin32CodexCandidates() {
     path.join(npmRoot, pkgName, 'vendor', archTriple, 'bin', 'codex.exe'),
     path.join(npmRoot, 'codex', 'vendor', archTriple, 'bin', 'codex.exe'),
   ]) {
-    if (fs.existsSync(p)) candidates.push({ exe: p, priority: 10 });
+    add(p, 10);
   }
 
   return candidates;
 }
 
-function resolveCodexBinaryWin32(cacheFilePath = '') {
-  // Fast path: reuse cached resolved binary path for 24h if the executable still exists.
-  if (cacheFilePath && !process.env.CODEX_BINARY_PATH) {
+function resolveCodexBinaryWin32(cacheFilePath = '', { forceProbe = false } = {}) {
+  const fastCandidates = collectWin32CodexCandidates({ includeAppx: false });
+  const fastSig = buildCandidatesSignature(fastCandidates);
+
+  // Fast path: reuse cached binary ONLY if candidate set & file mtimes haven't changed (and < 24h old).
+  if (!forceProbe && cacheFilePath && !process.env.CODEX_BINARY_PATH) {
     try {
       if (fs.existsSync(cacheFilePath)) {
         const cached = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
         const ageMs = Date.now() - (cached.checkedAt || 0);
-        if (cached.exe && fs.existsSync(cached.exe) && ageMs < 24 * 60 * 60 * 1000) {
+        if (
+          cached.exe &&
+          fs.existsSync(cached.exe) &&
+          cached.signature &&
+          cached.signature === fastSig &&
+          ageMs < 24 * 60 * 60 * 1000
+        ) {
           return { exe: cached.exe, prefixArgs: cached.prefixArgs || [], version: cached.version || '' };
         }
       }
     } catch {}
   }
 
-  const candidates = collectWin32CodexCandidates();
+  const candidates = collectWin32CodexCandidates({ includeAppx: true });
   let best = null;
   for (const c of candidates) {
     const ver = probeCodexVersion(c.exe);
@@ -123,7 +209,7 @@ function resolveCodexBinaryWin32(cacheFilePath = '') {
       best = { ...c, ver };
       continue;
     }
-    const cmp = compareSemverTuple(ver.tuple, best.ver.tuple);
+    const cmp = compareSemver(ver.semver, best.ver.semver);
     if (cmp > 0 || (cmp === 0 && c.priority > best.priority)) {
       best = { ...c, ver };
     }
@@ -133,7 +219,11 @@ function resolveCodexBinaryWin32(cacheFilePath = '') {
     if (cacheFilePath) {
       try {
         fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
-        fs.writeFileSync(cacheFilePath, JSON.stringify({ ...resolved, checkedAt: Date.now() }, null, 2), 'utf8');
+        fs.writeFileSync(
+          cacheFilePath,
+          JSON.stringify({ ...resolved, signature: fastSig, checkedAt: Date.now() }, null, 2),
+          'utf8'
+        );
       } catch {}
     }
     return resolved;
@@ -199,20 +289,26 @@ function collectPosixCodexCandidates() {
   return candidates;
 }
 
-function resolveCodexBinaryPosix(cacheFilePath = '') {
-  if (cacheFilePath && !process.env.CODEX_BINARY_PATH) {
+function resolveCodexBinaryPosix(cacheFilePath = '', { forceProbe = false } = {}) {
+  const candidates = collectPosixCodexCandidates();
+  const sig = buildCandidatesSignature(candidates);
+  if (!forceProbe && cacheFilePath && !process.env.CODEX_BINARY_PATH) {
     try {
       if (fs.existsSync(cacheFilePath)) {
         const cached = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
         const ageMs = Date.now() - (cached.checkedAt || 0);
-        if (cached.exe && (cached.exe === 'codex' || fs.existsSync(cached.exe)) && ageMs < 24 * 60 * 60 * 1000) {
+        if (
+          cached.exe &&
+          (cached.exe === 'codex' || fs.existsSync(cached.exe)) &&
+          cached.signature === sig &&
+          ageMs < 24 * 60 * 60 * 1000
+        ) {
           return { exe: cached.exe, version: cached.version || '' };
         }
       }
     } catch {}
   }
 
-  const candidates = collectPosixCodexCandidates();
   let best = null;
   for (const c of candidates) {
     const ver = probeCodexVersion(c.exe);
@@ -221,7 +317,7 @@ function resolveCodexBinaryPosix(cacheFilePath = '') {
       best = { ...c, ver };
       continue;
     }
-    const cmp = compareSemverTuple(ver.tuple, best.ver.tuple);
+    const cmp = compareSemver(ver.semver, best.ver.semver);
     if (cmp > 0 || (cmp === 0 && c.priority > best.priority)) {
       best = { ...c, ver };
     }
@@ -231,7 +327,11 @@ function resolveCodexBinaryPosix(cacheFilePath = '') {
     if (cacheFilePath) {
       try {
         fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
-        fs.writeFileSync(cacheFilePath, JSON.stringify({ ...resolved, checkedAt: Date.now() }, null, 2), 'utf8');
+        fs.writeFileSync(
+          cacheFilePath,
+          JSON.stringify({ ...resolved, signature: sig, checkedAt: Date.now() }, null, 2),
+          'utf8'
+        );
       } catch {}
     }
     return resolved;
@@ -398,7 +498,8 @@ export class CodexAppServerClient {
     try {
       const p = this._dataPath(file);
       if (!fs.existsSync(p)) return fallback;
-      return JSON.parse(fs.readFileSync(p, 'utf8'));
+      const raw = fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
+      return JSON.parse(raw);
     } catch {
       return fallback;
     }
@@ -463,10 +564,12 @@ export class CodexAppServerClient {
   }
 
   getHealth() {
+    const serverVersion = parseSemver(this.serverInfo?.userAgent || '').raw || '';
     return {
       wsUrl: this.wsUrl,
       remoteCommand: `codex --remote ${this.wsUrl}`,
       connected: this.connected,
+      serverVersion,
       serverInfo: this.serverInfo,
       lastError: this.lastError,
     };
@@ -760,9 +863,74 @@ export class CodexAppServerClient {
     });
   }
 
-  _spawnDetachedAppServer() {
+  _resolveLatestBinary({ forceProbe = false } = {}) {
+    const cacheFile = this._dataPath('resolved-binary.json');
     if (process.platform === 'win32') {
-      const { exe, prefixArgs } = resolveCodexBinaryWin32(this._dataPath('resolved-binary.json'));
+      return resolveCodexBinaryWin32(cacheFile, { forceProbe });
+    }
+    return resolveCodexBinaryPosix(cacheFile, { forceProbe });
+  }
+
+  _stopManagedAppServer() {
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+      this.connected = false;
+    }
+    try {
+      if (process.platform === 'win32') {
+        const needle = `--listen ${this.wsUrl}`;
+        const psCmd = `Get-CimInstance Win32_Process -Filter "Name = 'codex.exe'" | Where-Object { $_.CommandLine -like ${psSingleQuote('*' + needle + '*')} } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+        execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+          timeout: 5000,
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+      } else {
+        execFileSync('pkill', ['-f', `app-server --listen ${this.wsUrl}`], {
+          timeout: 3000,
+          stdio: 'ignore',
+        });
+      }
+    } catch {
+      // Ignore if already exited.
+    }
+  }
+
+  async upgradeServerIfNeeded({ force = false } = {}) {
+    if (!this.connected || !this.serverInfo?.userAgent) return false;
+    const runningSemver = parseSemver(this.serverInfo.userAgent);
+    const latest = this._resolveLatestBinary({ forceProbe: force });
+    const latestSemver = parseSemver(latest.version || '');
+    if (!latestSemver.raw || compareSemver(latestSemver, runningSemver) <= 0) {
+      return false;
+    }
+
+    // Never interrupt an active running Codex turn unless explicitly forced.
+    if (!force) {
+      try {
+        const recent = await this.listThreads({ limit: 15, useStateDbOnly: true });
+        if (recent.some((t) => t.status === 'active')) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+
+    this._stopManagedAppServer();
+    await sleep(300);
+    this.modelsCache = [];
+    this.modelsFetchedAt = 0;
+    await this.ensureConnected({ autoStart: true });
+    return true;
+  }
+
+  _spawnDetachedAppServer({ forceProbe = false } = {}) {
+    if (process.platform === 'win32') {
+      const { exe, prefixArgs } = this._resolveLatestBinary({ forceProbe });
       const allArgs = [...prefixArgs, 'app-server', '--listen', this.wsUrl];
       const argArrayLiteral = `@(${allArgs.map(psSingleQuote).join(', ')})`;
       const psCmd = `Start-Process -FilePath ${psSingleQuote(exe)} -ArgumentList ${argArrayLiteral} -WindowStyle Hidden`;
@@ -781,7 +949,7 @@ export class CodexAppServerClient {
       return;
     }
 
-    const { exe } = resolveCodexBinaryPosix(this._dataPath('resolved-binary.json'));
+    const { exe } = this._resolveLatestBinary({ forceProbe });
     const child = spawn(exe, ['app-server', '--listen', this.wsUrl], {
       detached: true,
       stdio: 'ignore',
@@ -891,8 +1059,17 @@ export class CodexAppServerClient {
     }
 
     const fetchNow = async () => {
-      const res = await this.rpc('model/list', { includeHidden: false });
-      const rawList = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : [];
+      const rawList = [];
+      let cursor = null;
+      for (let page = 0; page < 5; page++) {
+        const params = { includeHidden: false, limit: 50 };
+        if (cursor) params.cursor = cursor;
+        const res = await this.rpc('model/list', params);
+        const batch = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : [];
+        rawList.push(...batch);
+        cursor = res?.nextCursor || null;
+        if (!cursor || batch.length === 0) break;
+      }
       const normalized = rawList.map((m) => {
         const serviceTiers = Array.isArray(m.serviceTiers) ? m.serviceTiers : [];
         const additionalSpeedTiers = Array.isArray(m.additionalSpeedTiers) ? m.additionalSpeedTiers : [];
@@ -1000,6 +1177,7 @@ export class CodexAppServerClient {
   async warmup() {
     try {
       await this.ensureConnected({ autoStart: true });
+      await this.upgradeServerIfNeeded({ force: false }).catch(() => {});
       await Promise.all([
         this.listModels({ forceRefresh: true }).catch(() => {}),
         this.listRecentWorkspaces({ useStateDbOnly: true }).catch(() => {}),

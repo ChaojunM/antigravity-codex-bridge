@@ -312,6 +312,9 @@ async function collectConsoleState({
   let connectError = null;
   try {
     await codex.ensureConnected({ autoStart });
+    if (forceRefresh) {
+      await codex.upgradeServerIfNeeded({ force: true }).catch(() => {});
+    }
   } catch (err) {
     connectError = err.message;
   }
