@@ -475,6 +475,35 @@ export class CodexAppServerClient {
     return this.latestPushedDraft;
   }
 
+  listSavedSessions(limit = 20) {
+    const dir = this._dataPath('sessions');
+    const items = [];
+    try {
+      if (!fs.existsSync(dir)) return [];
+      for (const file of fs.readdirSync(dir)) {
+        if (!file.endsWith('.json')) continue;
+        const rec = this._readJson(path.join('sessions', file), null);
+        if (!rec || !rec.sessionKey) continue;
+        const safeKey = this._sanitizeSessionKey(rec.sessionKey);
+        if (this._isEphemeralKey(safeKey)) continue;
+        const title = rec.draft?.title || '';
+        const planLen = rec.draft?.plan?.length || 0;
+        const cwd = rec.prefs?.cwd || rec.draft?.cwd || '';
+        const threadId = rec.lastDispatch?.threadId || rec.prefs?.threadId || rec.draft?.threadId || '';
+        if (!title && !planLen && !threadId) continue;
+        items.push({
+          sessionKey: safeKey,
+          title: title || (rec.draft?.plan ? rec.draft.plan.slice(0, 48).replace(/\s+/g, ' ') : `对话 ${safeKey.slice(0, 8)}`),
+          cwd,
+          threadId,
+          hasPlan: planLen > 0,
+          updatedAt: rec.updatedAt || rec.draft?.updatedAt || rec.lastDispatch?.dispatchedAt || 0,
+        });
+      }
+    } catch {}
+    return items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, limit);
+  }
+
   _defaultPrefs() {
     const globalDefaults = this._readJson('prefs.json', {});
     return {

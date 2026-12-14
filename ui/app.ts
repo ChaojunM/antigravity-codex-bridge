@@ -88,6 +88,15 @@ interface LiveRun {
   error: string | null;
 }
 
+interface SavedSessionSummary {
+  sessionKey: string;
+  title: string;
+  cwd: string;
+  threadId: string;
+  hasPlan: boolean;
+  updatedAt: number;
+}
+
 interface ConsoleState {
   generatedAt?: number;
   sessionKey?: string;
@@ -99,6 +108,7 @@ interface ConsoleState {
     cwd: string;
     updatedAt: number;
   } | null;
+  savedSessions?: SavedSessionSummary[];
   health: {
     wsUrl: string;
     remoteCommand: string;
@@ -1243,6 +1253,8 @@ function render() {
   const activeEffortObj = efforts.find((e) => e.reasoningEffort === form.effort);
   const workspaces = state?.workspaces || [];
   const threads = state?.threads || [];
+  const savedSessions = state?.savedSessions || [];
+  const isEphemeralPane = activeSessionKey.startsWith('pane-') || activeSessionKey === 'default';
   const live = state?.liveStatus?.live;
   const lastDispatch = state?.liveStatus?.lastDispatch;
   const canSendMessage = Boolean(app.getHostCapabilities()?.message);
@@ -1305,16 +1317,33 @@ function render() {
       ${!errorBanner && health.lastError && !health.connected ? `<div class="alert error">${esc(health.lastError)}</div>` : ''}
       ${notice ? `<div class="alert info">${esc(notice)}</div>` : ''}
       ${
-        state?.latestPushedDraft &&
-        activeSessionKey.startsWith('pane-') &&
-        dismissedDraftKey !== `${state.latestPushedDraft.sessionKey}:${state.latestPushedDraft.updatedAt}` &&
-        !form.prompt.trim()
-          ? `<div class="alert info row" style="justify-content:space-between; flex-wrap:wrap;">
-               <span>发现 Antigravity 刚推送的方案：<strong>${esc(state.latestPushedDraft.title || state.latestPushedDraft.planPreview || '新方案')}</strong></span>
-               <span class="row">
-                 <button type="button" class="primary btn-mini" id="btn-bind-pushed-draft">载入并绑定对话</button>
-                 <button type="button" class="ghost btn-mini" id="btn-dismiss-pushed-draft">忽略</button>
-               </span>
+        savedSessions.length > 0
+          ? `<div class="card" style="padding:8px 10px; gap:6px;">
+               <div class="row" style="justify-content:space-between; flex-wrap:wrap;">
+                 <span class="hint">
+                   ${
+                     isEphemeralPane
+                       ? '当前为手动打开的临时面板（关闭重开后可在此一键恢复原对话内容）'
+                       : `已关联对话：<code class="mono">${esc(activeSessionKey.slice(0, 8))}</code>`
+                   }
+                 </span>
+                 ${
+                   isEphemeralPane && canSendMessage
+                     ? `<button type="button" class="btn-mini" id="btn-sync-current-conv" title="让当前 Antigravity 对话重新同步方案到本面板">同步当前对话</button>`
+                     : ''
+                 }
+               </div>
+               <select id="sel-saved-session">
+                 <option value="">${isEphemeralPane ? '-- 选择要恢复的已有 Antigravity 对话内容 --' : '-- 切换其他已保存对话 / 新建空白面板 --'}</option>
+                 ${!isEphemeralPane ? `<option value="__new_blank__">+ 切回全新空白临时面板</option>` : ''}
+                 ${savedSessions
+                   .map((s) => {
+                     const selected = s.sessionKey === activeSessionKey;
+                     const tag = s.threadId ? ' · 已绑线程' : s.hasPlan ? ' · 有方案' : '';
+                     return `<option value="${esc(s.sessionKey)}" ${selected ? 'selected' : ''}>${esc(s.title)} (${esc(s.sessionKey.slice(0, 8))}${esc(tag)})</option>`;
+                   })
+                   .join('')}
+               </select>
              </div>`
           : ''
       }
@@ -1544,17 +1573,44 @@ function render() {
 
 function bindEvents() {
   document.getElementById('btn-copy-remote')?.addEventListener('click', copyRemoteCommand);
-  document.getElementById('btn-bind-pushed-draft')?.addEventListener('click', () => {
-    const pushed = state?.latestPushedDraft;
-    if (!pushed?.sessionKey) return;
-    activeSessionKey = pushed.sessionKey;
-    lastHydratedSessionKey = pushed.sessionKey;
+  document.getElementById('sel-saved-session')?.addEventListener('change', (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    if (!val) return;
+    if (val === '__new_blank__') {
+      activeSessionKey = EPHEMERAL_SESSION_KEY;
+      lastHydratedSessionKey = EPHEMERAL_SESSION_KEY;
+      form.mode = 'new';
+      form.threadId = '';
+      form.title = '';
+      form.prompt = '';
+      form.planFile = '';
+      watchThreadId = '';
+      void refreshState(false, false);
+      return;
+    }
+    activeSessionKey = val;
+    lastHydratedSessionKey = val;
     void refreshState(false, false);
   });
-  document.getElementById('btn-dismiss-pushed-draft')?.addEventListener('click', () => {
-    const pushed = state?.latestPushedDraft;
-    if (pushed) dismissedDraftKey = `${pushed.sessionKey}:${pushed.updatedAt}`;
-    render();
+  document.getElementById('btn-sync-current-conv')?.addEventListener('click', () => {
+    void app
+      .sendMessage({
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '请调用 `open_codex_console`（带上当前对话的 `conversationId`）把当前对话的方案和绑定线程重新同步到右侧 Codex Bridge 面板。',
+          },
+        ],
+      })
+      .then(() => {
+        notice = '已请求当前对话重新同步到本面板...';
+        render();
+      })
+      .catch((err: any) => {
+        errorBanner = err?.message || String(err);
+        render();
+      });
   });
   document.getElementById('btn-start-server')?.addEventListener('click', () => void startServerNow());
   document.getElementById('btn-refresh')?.addEventListener('click', () => void refreshState(true, true, true));

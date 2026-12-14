@@ -376,6 +376,7 @@ async function collectConsoleState({
     generatedAt: Date.now(),
     sessionKey,
     latestPushedDraft: codex.getLatestPushedDraft(sessionKey),
+    savedSessions: codex.listSavedSessions(20),
     health,
     prefs,
     draft,
