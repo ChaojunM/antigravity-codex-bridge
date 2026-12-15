@@ -141,6 +141,7 @@ interface ConsoleState {
     hasActive: boolean;
     lastDispatch: {
       threadId: string;
+      forkedFromThreadId?: string;
       turnId: string | null;
       cwd: string;
       model: string | null;
@@ -687,7 +688,10 @@ async function dispatchNow(customPrompt?: string, forceResumeThreadId?: string) 
     activeView = 'process';
     userPinnedView = true;
     const willAutoReview = form.autoReview && Boolean(app.getHostCapabilities()?.message);
-    notice = `已派发给 Codex（${res.record?.model || 'default'} / ${res.record?.effort || 'default'}${res.record?.serviceTier ? ` / ${res.record.serviceTier}` : ''}）。${willAutoReview ? '完成后将自动通知 Antigravity 验收。' : ''}`;
+    const forkNote = res.record?.forkedFromThreadId
+      ? `（原线程 ${res.record.forkedFromThreadId.slice(0, 8)} 被其他客户端占用，已自动 fork 继承全部历史上下文）`
+      : '';
+    notice = `已派发给 Codex${forkNote}（${res.record?.model || 'default'} / ${res.record?.effort || 'default'}${res.record?.serviceTier ? ` / ${res.record.serviceTier}` : ''}）。${willAutoReview ? '完成后将自动通知 Antigravity 验收。' : ''}`;
     ensurePolling();
     void refreshThreadsOnly();
   } catch (e: any) {

@@ -1263,16 +1263,68 @@ export class CodexAppServerClient {
     }
 
     let targetThreadId = threadId?.trim() || '';
+    let forkedFromThreadId = null;
     if (mode === 'resume' && targetThreadId) {
-      const resumeRes = await this.rpc('thread/resume', {
-        threadId: targetThreadId,
-        cwd: cleanCwd,
-        model: resolvedModel,
-        serviceTier: resolvedServiceTier,
-        approvalPolicy,
-        sandbox,
-      });
-      targetThreadId = resumeRes?.thread?.id || targetThreadId;
+      let alreadyLoadedHere = false;
+      try {
+        const loadedRes = await this.rpc('thread/loaded/list', {});
+        const loadedIds = Array.isArray(loadedRes?.data) ? loadedRes.data : [];
+        alreadyLoadedHere = loadedIds.includes(targetThreadId);
+      } catch {}
+
+      if (!alreadyLoadedHere) {
+        try {
+          const resumeRes = await this.rpc('thread/resume', {
+            threadId: targetThreadId,
+            cwd: cleanCwd,
+            model: resolvedModel,
+            serviceTier: resolvedServiceTier,
+            approvalPolicy,
+            sandbox,
+          });
+          targetThreadId = resumeRes?.thread?.id || targetThreadId;
+        } catch (resumeErr) {
+          const msg = String(resumeErr?.message || resumeErr || '');
+          if (/already has an active writer/i.test(msg)) {
+            // Another Codex client (e.g. Codex Desktop App or VS Code extension) holds the
+            // cross-process writer lock on this thread. First verify no turn is actively running.
+            let turnInProgress = false;
+            try {
+              const check = await this.readThread(targetThreadId, true);
+              const turns = Array.isArray(check?.thread?.turns) ? check.thread.turns : [];
+              const lastTurn = turns[turns.length - 1];
+              if (lastTurn && lastTurn.status === 'inProgress') {
+                turnInProgress = true;
+              }
+            } catch {}
+            if (turnInProgress) {
+              throw new Error(
+                `Thread ${targetThreadId} is currently executing an in-progress turn in another Codex client. Wait for it to finish or interrupt it before sending a follow-up.`
+              );
+            }
+            // Seamlessly fork the locked idle thread so 100% of prior Codex conversation history
+            // & context is preserved without colliding with the other client's writer lock.
+            const originalId = targetThreadId;
+            const forkRes = await this.rpc('thread/fork', {
+              threadId: originalId,
+              cwd: cleanCwd,
+              model: resolvedModel,
+              serviceTier: resolvedServiceTier,
+              approvalPolicy,
+              sandbox,
+              excludeTurns: true,
+            });
+            const forkedId = forkRes?.thread?.id;
+            if (!forkedId) {
+              throw resumeErr;
+            }
+            forkedFromThreadId = originalId;
+            targetThreadId = forkedId;
+          } else {
+            throw resumeErr;
+          }
+        }
+      }
     } else {
       const startRes = await this.rpc('thread/start', {
         cwd: cleanCwd,
@@ -1317,6 +1369,7 @@ export class CodexAppServerClient {
     const record = {
       sessionKey: this._sanitizeSessionKey(sessionKey),
       threadId: targetThreadId,
+      ...(forkedFromThreadId ? { forkedFromThreadId } : {}),
       turnId,
       cwd: cleanCwd,
       mode,

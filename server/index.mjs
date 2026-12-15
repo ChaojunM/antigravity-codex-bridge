@@ -548,8 +548,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       case 'codex_dispatch_direct': {
         const prefs = codex.getPrefs(sessionKey);
         const lastDispatch = codex.getLastDispatch(sessionKey);
-        const mode = args.mode || (args.threadId ? 'resume' : prefs.mode || 'new');
-        const threadId = args.threadId || (mode === 'resume' ? lastDispatch?.threadId || prefs.threadId : '');
+        const existingThreadId = args.threadId || lastDispatch?.threadId || prefs.threadId || '';
+        const mode = args.mode || (existingThreadId ? 'resume' : prefs.mode || 'new');
+        const threadId = mode === 'resume' ? existingThreadId : '';
         const record = await codex.dispatchTask({
           sessionKey,
           cwd: args.cwd || lastDispatch?.cwd || prefs.cwd,
@@ -562,11 +563,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
           approvalPolicy: args.approvalPolicy || prefs.approvalPolicy || 'on-request',
           prompt: args.prompt,
         });
+        const forkNote = record.forkedFromThreadId
+          ? `（原线程 ${record.forkedFromThreadId} 正被其他 Codex 客户端占用，已自动 fork 继承全部历史上下文到新线程）`
+          : '';
         return {
           content: [
             {
               type: 'text',
-              text: `已派发给 Codex（thread: ${record.threadId}, turn: ${record.turnId}, model: ${record.model}, effort: ${record.effort}, tier: ${record.serviceTier || 'default'}）。可在终端执行 \`codex --remote ${config.wsUrl}\` 实时查看。`,
+              text: `已派发给 Codex${forkNote}（thread: ${record.threadId}, turn: ${record.turnId}, model: ${record.model}, effort: ${record.effort}, tier: ${record.serviceTier || 'default'}）。可在终端执行 \`codex --remote ${config.wsUrl}\` 实时查看。`,
             },
           ],
           structuredContent: record,
