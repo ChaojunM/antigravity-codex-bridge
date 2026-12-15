@@ -60,8 +60,24 @@ const APP_ONLY_META = {
   ui: { visibility: ['app'] },
 };
 
-function resolveSessionKey(args = {}) {
-  return String(args.conversationId || args.sessionKey || 'default').trim() || 'default';
+function resolveSessionKey(args = {}, meta = null) {
+  const explicit = String(args.conversationId || args.sessionKey || '').trim();
+  // Prefer explicit non-ephemeral conversation ID (e.g. user picked a saved conversation in dropdown
+  // or agent passed conversationId).
+  if (explicit && explicit !== 'default' && !explicit.startsWith('pane-')) {
+    return explicit;
+  }
+  // Automatically bind to Antigravity's owning conversation ID from MCP _meta
+  // (sent on manual "+" side-pane opens as well as agent tool calls!).
+  const hostConvId = String(
+    meta?.['antigravity.google/conversation_id'] ||
+      meta?.['antigravity.google/root_conversation_id'] ||
+      ''
+  ).trim();
+  if (hostConvId && !args.forceBlank) {
+    return hostConvId;
+  }
+  return explicit || 'default';
 }
 
 const TOOLS = [
@@ -133,6 +149,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         sessionKey: { type: 'string' },
+        forceBlank: { type: 'boolean' },
         autoStart: { type: 'boolean' },
         forceRefresh: { type: 'boolean' },
         cwd: { type: 'string' },
@@ -444,9 +461,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: TOOLS,
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const { name, arguments: args = {} } = request.params;
-  const sessionKey = resolveSessionKey(args);
+  const sessionKey = resolveSessionKey(args, request.params._meta || extra?._meta || null);
 
   try {
     switch (name) {

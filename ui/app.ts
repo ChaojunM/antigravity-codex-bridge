@@ -540,13 +540,14 @@ function schedulePersistDraft() {
   }, 450);
 }
 
-async function refreshState(autoStart = true, preserveUserPrompt = true, forceRefresh = false) {
+async function refreshState(autoStart = true, preserveUserPrompt = true, forceRefresh = false, forceBlank = false) {
   busyAction = 'refresh';
   errorBanner = '';
   render();
   try {
     const next = await callTool<ConsoleState>('app_get_state', {
       sessionKey: activeSessionKey,
+      forceBlank,
       autoStart,
       forceRefresh,
       cwd: preserveUserPrompt ? (showAllWorkspacesThreads ? '' : form.cwd) : '',
@@ -1585,7 +1586,7 @@ function bindEvents() {
       form.prompt = '';
       form.planFile = '';
       watchThreadId = '';
-      void refreshState(false, false);
+      void refreshState(false, false, false, true);
       return;
     }
     activeSessionKey = val;
