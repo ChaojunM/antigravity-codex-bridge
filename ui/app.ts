@@ -150,6 +150,7 @@ interface ConsoleState {
       fastMode: boolean;
       autoReview?: boolean;
       reviewNotifiedAt?: number | null;
+      dispatchedAt?: number;
     } | null;
     live?: LiveRun;
   };
@@ -170,7 +171,10 @@ let userPinnedView = false;
 let watchThreadId = '';
 let followupText = '';
 let pollTimer: number | null = null;
+let idleWatchTimer: number | null = null;
 let pollInFlight = false;
+let idleWatchInFlight = false;
+let knownDispatchedAt = 0;
 let draftSaveTimer: number | null = null;
 const EPHEMERAL_SESSION_KEY = `pane-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
 let autoReviewClaimInFlight = false;
@@ -413,10 +417,19 @@ function syncFormFromState(nextState: ConsoleState, preserveUserPrompt = false) 
   const switchedSession = prevKey !== activeSessionKey;
   if (switchedSession) {
     watchThreadId = '';
+    knownDispatchedAt = 0;
     activeView = 'config';
     userPinnedView = false;
     notice = '';
     errorBanner = '';
+  }
+
+  const incomingDispatchedAt = nextState.liveStatus?.lastDispatch?.dispatchedAt || 0;
+  if (incomingDispatchedAt > knownDispatchedAt) {
+    knownDispatchedAt = incomingDispatchedAt;
+    if (nextState.liveStatus?.lastDispatch?.threadId) {
+      watchThreadId = nextState.liveStatus.lastDispatch.threadId;
+    }
   }
 
   const prefs = nextState.prefs || ({} as ConsoleState['prefs']);
@@ -502,6 +515,46 @@ function ensurePolling() {
   } else if (pollTimer !== null) {
     window.clearInterval(pollTimer);
     pollTimer = null;
+  }
+
+  // Keep a lightweight 3s idle watch so tasks dispatched directly by Antigravity
+  // (`codex_dispatch_direct`) automatically appear and start streaming in the open side pane.
+  if (idleWatchTimer === null) {
+    idleWatchTimer = window.setInterval(() => {
+      void checkExternalDispatch();
+    }, 3000);
+  }
+}
+
+async function checkExternalDispatch() {
+  if (document.hidden || idleWatchInFlight || pollInFlight) return;
+  if (!state?.health?.connected) return;
+  if (!activeSessionKey || activeSessionKey === 'default' || activeSessionKey.startsWith('pane-')) return;
+  idleWatchInFlight = true;
+  try {
+    const res = await callTool<{ lastDispatch: ConsoleState['liveStatus']['lastDispatch'] }>(
+      'app_check_session_dispatch',
+      { sessionKey: activeSessionKey }
+    );
+    const latest = res?.lastDispatch;
+    if (latest?.threadId && latest.dispatchedAt && latest.dispatchedAt > knownDispatchedAt) {
+      knownDispatchedAt = latest.dispatchedAt;
+      watchThreadId = latest.threadId;
+      form.mode = 'resume';
+      form.threadId = latest.threadId;
+      if (latest.cwd) form.cwd = latest.cwd;
+      notice = latest.forkedFromThreadId
+        ? `检测到新派发的任务（原线程被占用，已自动 fork 继承全部上下文），正在实时同步...`
+        : `检测到 Antigravity 新派发的 Codex 任务，正在实时同步...`;
+      activeView = 'process';
+      userPinnedView = true;
+      await pollLiveStatus();
+      void refreshThreadsOnly();
+    }
+  } catch {
+    // Ignore transient errors quietly
+  } finally {
+    idleWatchInFlight = false;
   }
 }
 
@@ -680,6 +733,9 @@ async function dispatchNow(customPrompt?: string, forceResumeThreadId?: string) 
       form.mode = 'resume';
       form.threadId = res.record.threadId;
       watchThreadId = res.record.threadId;
+      if ((res.record as any).dispatchedAt) {
+        knownDispatchedAt = (res.record as any).dispatchedAt;
+      }
     }
     if (forceResumeThreadId) {
       followupText = '';
@@ -777,6 +833,34 @@ async function pollLiveStatus() {
       threadId: targetId,
     });
     if (state) {
+      // If a newer dispatch arrived for this conversation (e.g. via codex_dispatch_direct),
+      // immediately switch over to follow the new thread instead of staying stuck on the old one.
+      const latestDispatch = liveStatus?.lastDispatch;
+      if (
+        latestDispatch?.threadId &&
+        latestDispatch.dispatchedAt &&
+        latestDispatch.dispatchedAt > knownDispatchedAt &&
+        latestDispatch.threadId !== targetId
+      ) {
+        knownDispatchedAt = latestDispatch.dispatchedAt;
+        watchThreadId = latestDispatch.threadId;
+        form.mode = 'resume';
+        form.threadId = latestDispatch.threadId;
+        const freshStatus = await callTool<ConsoleState['liveStatus']>('app_get_turn_live', {
+          sessionKey: activeSessionKey,
+          threadId: latestDispatch.threadId,
+        });
+        state.liveStatus = freshStatus;
+        notice = '已自动切换到本对话最新派发的 Codex 任务。';
+        ensurePolling();
+        await maybeTriggerAutoReview('live');
+        render();
+        return;
+      }
+
+      if (latestDispatch?.dispatchedAt && latestDispatch.dispatchedAt > knownDispatchedAt) {
+        knownDispatchedAt = latestDispatch.dispatchedAt;
+      }
       state.liveStatus = liveStatus;
       ensurePolling();
       await maybeTriggerAutoReview('live');
@@ -1869,7 +1953,7 @@ async function bootstrap() {
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
-      void pollLiveStatus();
+      void checkExternalDispatch().then(() => pollLiveStatus());
     }
   });
 }

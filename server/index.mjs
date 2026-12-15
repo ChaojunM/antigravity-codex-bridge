@@ -266,6 +266,19 @@ const TOOLS = [
     _meta: APP_ONLY_META,
   },
   {
+    name: 'app_check_session_dispatch',
+    title: 'Check Latest Session Dispatch',
+    description: 'Lightweight local check for whether a newer Codex task was dispatched for this conversation (e.g. via codex_dispatch_direct).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionKey: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
     name: 'app_interrupt_turn',
     title: 'Interrupt Active Turn',
     description: 'Send turn/interrupt to stop a running Codex turn.',
@@ -646,6 +659,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
         return {
           content: [{ type: 'text', text: 'Live status fetched.' }],
           structuredContent: liveStatus,
+        };
+      }
+
+      case 'app_check_session_dispatch': {
+        const lastDispatch = codex.getLastDispatch(sessionKey);
+        return {
+          content: [{ type: 'text', text: 'Checked.' }],
+          structuredContent: {
+            sessionKey,
+            lastDispatch,
+          },
         };
       }
 
