@@ -19,10 +19,10 @@ if [ "$NODE_MAJOR" -lt 22 ]; then
   exit 1
 fi
 
-if command -v codex >/dev/null 2>&1 || [ -x "/Applications/Codex.app/Contents/Resources/codex" ] || ls "$HOME"/.vscode/extensions/openai.chatgpt-*/bin/*/codex >/dev/null 2>&1; then
+if [ -x "/Applications/Codex.app/Contents/Resources/codex" ] || [ -x "$HOME/Applications/Codex.app/Contents/Resources/codex" ] || command -v codex >/dev/null 2>&1; then
   echo "[OK] Detected local OpenAI Codex installation."
 else
-  echo "[WARN] OpenAI Codex not detected yet. Make sure Codex Desktop, VS Code Codex extension, or 'npm i -g @openai/codex' is installed and logged in."
+  echo "[WARN] OpenAI Codex not detected yet. Make sure Codex Desktop App or 'npm i -g @openai/codex' is installed and logged in."
 fi
 
 for f in plugin.json mcp_config.json dist/server.mjs dist/app.html skills/codex-bridge/SKILL.md; do

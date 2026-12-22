@@ -105,45 +105,28 @@ function findWin32DesktopCodexViaAppx() {
   return '';
 }
 
-function collectWin32CodexCandidates({ includeAppx = false } = {}) {
+function collectWin32CodexCandidates({ includeAppx = true } = {}) {
   const candidates = [];
   const seen = new Set();
-  const add = (exe, priority) => {
+  const add = (exe, priority, source) => {
     const key = exe.toLowerCase();
     if (seen.has(key)) return;
     if (fs.existsSync(exe)) {
       seen.add(key);
-      candidates.push({ exe, priority });
+      candidates.push({ exe, priority, source });
     }
   };
 
   if (process.env.CODEX_BINARY_PATH) {
-    add(process.env.CODEX_BINARY_PATH, 100);
+    add(process.env.CODEX_BINARY_PATH, 100, 'env');
   }
 
   const home = os.homedir();
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const archTriple = process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
-  const vscodeArch = process.arch === 'arm64' ? 'windows-aarch64' : 'windows-x86_64';
   const pkgName = process.arch === 'arm64' ? 'codex-win32-arm64' : 'codex-win32-x64';
 
-  // 1. VS Code / Cursor OpenAI ChatGPT/Codex extensions
-  for (const extRoot of [
-    path.join(home, '.vscode', 'extensions'),
-    path.join(home, '.cursor', 'extensions'),
-  ]) {
-    try {
-      if (fs.existsSync(extRoot)) {
-        for (const entry of fs.readdirSync(extRoot)) {
-          if (/^openai\.chatgpt-/i.test(entry)) {
-            add(path.join(extRoot, entry, 'bin', vscodeArch, 'codex.exe'), 30);
-          }
-        }
-      }
-    } catch {}
-  }
-
-  // 2. Codex Desktop App (WindowsApps MSIX package)
+  // 1. Primary: Codex Desktop App (WindowsApps MSIX package — no VS Code extension dependency)
   const windowsApps = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsApps');
   let foundDesktop = false;
   try {
@@ -152,7 +135,7 @@ function collectWin32CodexCandidates({ includeAppx = false } = {}) {
         if (/^OpenAI\.Codex_/i.test(entry)) {
           const exe = path.join(windowsApps, entry, 'app', 'resources', 'codex.exe');
           if (fs.existsSync(exe)) {
-            add(exe, 20);
+            add(exe, 50, 'desktop');
             foundDesktop = true;
           }
         }
@@ -161,39 +144,32 @@ function collectWin32CodexCandidates({ includeAppx = false } = {}) {
   } catch {}
   if (!foundDesktop && includeAppx) {
     const appxExe = findWin32DesktopCodexViaAppx();
-    if (appxExe) add(appxExe, 20);
+    if (appxExe) add(appxExe, 50, 'desktop');
   }
 
-  // 3. Global npm @openai/codex binary
+  // 2. Fallback: Global npm @openai/codex CLI (only used when Codex Desktop App is absent or older)
   const npmRoot = path.join(appData, 'npm', 'node_modules', '@openai');
   for (const p of [
     path.join(npmRoot, 'codex', 'node_modules', '@openai', pkgName, 'vendor', archTriple, 'bin', 'codex.exe'),
     path.join(npmRoot, pkgName, 'vendor', archTriple, 'bin', 'codex.exe'),
     path.join(npmRoot, 'codex', 'vendor', archTriple, 'bin', 'codex.exe'),
   ]) {
-    add(p, 10);
+    add(p, 10, 'npm');
   }
 
   return candidates;
 }
 
 function resolveCodexBinaryWin32(cacheFilePath = '', { forceProbe = false } = {}) {
-  const fastCandidates = collectWin32CodexCandidates({ includeAppx: false });
-  const fastSig = buildCandidatesSignature(fastCandidates);
-
-  // Fast path: reuse cached binary ONLY if candidate set & file mtimes haven't changed (and < 24h old).
+  // Fast path: reuse cached Codex Desktop App binary if it still exists on disk and cache is fresh (< 6h).
+  // When Microsoft Store updates Codex Desktop App, the old package folder disappears so existsSync() immediately invalidates.
   if (!forceProbe && cacheFilePath && !process.env.CODEX_BINARY_PATH) {
     try {
       if (fs.existsSync(cacheFilePath)) {
-        const cached = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
+        const cached = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8').replace(/^\uFEFF/, ''));
         const ageMs = Date.now() - (cached.checkedAt || 0);
-        if (
-          cached.exe &&
-          fs.existsSync(cached.exe) &&
-          cached.signature &&
-          cached.signature === fastSig &&
-          ageMs < 24 * 60 * 60 * 1000
-        ) {
+        const isDesktop = cached.source === 'desktop' && /OpenAI\.Codex_/i.test(cached.exe || '');
+        if (cached.exe && fs.existsSync(cached.exe) && isDesktop && ageMs < 6 * 60 * 60 * 1000) {
           return { exe: cached.exe, prefixArgs: cached.prefixArgs || [], version: cached.version || '' };
         }
       }
@@ -201,8 +177,12 @@ function resolveCodexBinaryWin32(cacheFilePath = '', { forceProbe = false } = {}
   }
 
   const candidates = collectWin32CodexCandidates({ includeAppx: true });
+  // Prefer Codex Desktop App directly when installed; fall back to npm CLI only if Desktop App is not found.
+  const desktopCandidates = candidates.filter((c) => c.source === 'desktop' || c.source === 'env');
+  const pool = desktopCandidates.length > 0 ? desktopCandidates : candidates;
+
   let best = null;
-  for (const c of candidates) {
+  for (const c of pool) {
     const ver = probeCodexVersion(c.exe);
     if (!ver.ok) continue;
     if (!best) {
@@ -215,13 +195,13 @@ function resolveCodexBinaryWin32(cacheFilePath = '', { forceProbe = false } = {}
     }
   }
   if (best) {
-    const resolved = { exe: best.exe, prefixArgs: [], version: best.ver.raw };
+    const resolved = { exe: best.exe, prefixArgs: [], version: best.ver.raw, source: best.source };
     if (cacheFilePath) {
       try {
         fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
         fs.writeFileSync(
           cacheFilePath,
-          JSON.stringify({ ...resolved, signature: fastSig, checkedAt: Date.now() }, null, 2),
+          JSON.stringify({ ...resolved, checkedAt: Date.now() }, null, 2),
           'utf8'
         );
       } catch {}
@@ -232,9 +212,9 @@ function resolveCodexBinaryWin32(cacheFilePath = '', { forceProbe = false } = {}
   const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
   const npmCodexJs = path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
   if (fs.existsSync(npmCodexJs)) {
-    return { exe: process.execPath, prefixArgs: [npmCodexJs], version: '' };
+    return { exe: process.execPath, prefixArgs: [npmCodexJs], version: '', source: 'npm' };
   }
-  return { exe: 'codex.cmd', prefixArgs: [], version: '' };
+  return { exe: 'codex.cmd', prefixArgs: [], version: '', source: 'path' };
 }
 
 function psSingleQuote(s) {
@@ -244,48 +224,23 @@ function psSingleQuote(s) {
 function collectPosixCodexCandidates() {
   const candidates = [];
   if (process.env.CODEX_BINARY_PATH && fs.existsSync(process.env.CODEX_BINARY_PATH)) {
-    candidates.push({ exe: process.env.CODEX_BINARY_PATH, priority: 100 });
+    candidates.push({ exe: process.env.CODEX_BINARY_PATH, priority: 100, source: 'env' });
   }
 
   const home = os.homedir();
-  const extBinArch =
-    process.platform === 'darwin'
-      ? process.arch === 'arm64'
-        ? 'darwin-arm64'
-        : 'darwin-x86_64'
-      : process.arch === 'arm64'
-        ? 'linux-aarch64'
-        : 'linux-x86_64';
 
-  // 1. VS Code / Cursor OpenAI ChatGPT/Codex extensions
-  for (const extRoot of [
-    path.join(home, '.vscode', 'extensions'),
-    path.join(home, '.cursor', 'extensions'),
-  ]) {
-    try {
-      if (fs.existsSync(extRoot)) {
-        for (const entry of fs.readdirSync(extRoot)) {
-          if (/^openai\.chatgpt-/i.test(entry)) {
-            const exe = path.join(extRoot, entry, 'bin', extBinArch, 'codex');
-            if (fs.existsSync(exe)) candidates.push({ exe, priority: 30 });
-          }
-        }
-      }
-    } catch {}
-  }
-
-  // 2. macOS Codex Desktop App
+  // 1. Primary: macOS Codex Desktop App (no VS Code extension dependency)
   if (process.platform === 'darwin') {
     for (const appExe of [
       '/Applications/Codex.app/Contents/Resources/codex',
-      path.join(home, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'),
+      path.join(home, 'Applications', 'Codex.app', 'Contents/Resources/codex'),
     ]) {
-      if (fs.existsSync(appExe)) candidates.push({ exe: appExe, priority: 20 });
+      if (fs.existsSync(appExe)) candidates.push({ exe: appExe, priority: 50, source: 'desktop' });
     }
   }
 
-  // 3. codex in PATH
-  candidates.push({ exe: 'codex', priority: 10 });
+  // 2. Fallback: codex in PATH
+  candidates.push({ exe: 'codex', priority: 10, source: 'path' });
   return candidates;
 }
 
@@ -295,13 +250,13 @@ function resolveCodexBinaryPosix(cacheFilePath = '', { forceProbe = false } = {}
   if (!forceProbe && cacheFilePath && !process.env.CODEX_BINARY_PATH) {
     try {
       if (fs.existsSync(cacheFilePath)) {
-        const cached = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
+        const cached = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8').replace(/^\uFEFF/, ''));
         const ageMs = Date.now() - (cached.checkedAt || 0);
         if (
           cached.exe &&
           (cached.exe === 'codex' || fs.existsSync(cached.exe)) &&
           cached.signature === sig &&
-          ageMs < 24 * 60 * 60 * 1000
+          ageMs < 6 * 60 * 60 * 1000
         ) {
           return { exe: cached.exe, version: cached.version || '' };
         }
@@ -309,8 +264,11 @@ function resolveCodexBinaryPosix(cacheFilePath = '', { forceProbe = false } = {}
     } catch {}
   }
 
+  const desktopCandidates = candidates.filter((c) => c.source === 'desktop' || c.source === 'env');
+  const pool = desktopCandidates.length > 0 ? desktopCandidates : candidates;
+
   let best = null;
-  for (const c of candidates) {
+  for (const c of pool) {
     const ver = probeCodexVersion(c.exe);
     if (!ver.ok) continue;
     if (!best) {
@@ -323,7 +281,7 @@ function resolveCodexBinaryPosix(cacheFilePath = '', { forceProbe = false } = {}
     }
   }
   if (best) {
-    const resolved = { exe: best.exe, version: best.ver.raw };
+    const resolved = { exe: best.exe, version: best.ver.raw, source: best.source };
     if (cacheFilePath) {
       try {
         fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
@@ -336,7 +294,7 @@ function resolveCodexBinaryPosix(cacheFilePath = '', { forceProbe = false } = {}
     }
     return resolved;
   }
-  return { exe: 'codex', version: '' };
+  return { exe: 'codex', version: '', source: 'path' };
 }
 
 export function buildSandboxPolicy(sandboxMode, cwd) {
@@ -933,7 +891,31 @@ export class CodexAppServerClient {
     const runningSemver = parseSemver(this.serverInfo.userAgent);
     const latest = this._resolveLatestBinary({ forceProbe: force });
     const latestSemver = parseSemver(latest.version || '');
-    if (!latestSemver.raw || compareSemver(latestSemver, runningSemver) <= 0) {
+
+    // Also switch over if port 4500 is still running a non-Desktop binary (e.g. old VS Code extension)
+    // while Codex Desktop App is installed.
+    let runningNonDesktop = false;
+    if (process.platform === 'win32' && latest.source === 'desktop') {
+      try {
+        const needle = `--listen ${this.wsUrl}`;
+        const exeOut = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `(Get-CimInstance Win32_Process -Filter "Name = 'codex.exe'" | Where-Object { $_.CommandLine -like ${psSingleQuote('*' + needle + '*')} } | Select-Object -First 1).ExecutablePath`,
+          ],
+          { encoding: 'utf8', timeout: 4000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
+        ).trim();
+        if (exeOut && exeOut.toLowerCase() !== latest.exe.toLowerCase()) {
+          runningNonDesktop = true;
+        }
+      } catch {}
+    }
+
+    const isNewer = Boolean(latestSemver.raw && compareSemver(latestSemver, runningSemver) > 0);
+    if (!isNewer && !runningNonDesktop) {
       return false;
     }
 

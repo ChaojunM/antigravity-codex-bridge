@@ -22,24 +22,20 @@ if ($nodeMajor -lt 22) {
 }
 Write-Host "[OK] Detected Node.js $nodeVer" -ForegroundColor Green
 
-# 2. Check OpenAI Codex presence (Desktop App, VS Code extension, or CLI)
+# 2. Check OpenAI Codex presence (Codex Desktop App primary, CLI fallback)
 $codexFound = $false
-if (Get-Command codex -ErrorAction SilentlyContinue) { $codexFound = $true }
-if (-not $codexFound -and (Test-Path (Join-Path $HOME '.vscode\extensions'))) {
-  $extMatch = Get-ChildItem (Join-Path $HOME '.vscode\extensions') -Directory -Filter 'openai.chatgpt-*' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($extMatch) { $codexFound = $true }
-}
-if (-not $codexFound) {
-  $winApps = Join-Path $env:ProgramFiles 'WindowsApps'
-  $appMatch = Get-ChildItem $winApps -Directory -Filter 'OpenAI.Codex_*' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($appMatch) { $codexFound = $true }
+$appxPkg = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1
+if ($appxPkg -and (Test-Path (Join-Path $appxPkg.InstallLocation 'app\resources\codex.exe'))) {
+  $codexFound = $true
+  Write-Host "[OK] Detected Codex Desktop App ($($appxPkg.Version))." -ForegroundColor Green
+} elseif (Get-Command codex -ErrorAction SilentlyContinue) {
+  $codexFound = $true
+  Write-Host '[OK] Detected local Codex CLI.' -ForegroundColor Green
 }
 
-if ($codexFound) {
-  Write-Host '[OK] Detected local OpenAI Codex installation.' -ForegroundColor Green
-} else {
+if (-not $codexFound) {
   Write-Host '[WARN] OpenAI Codex not detected yet.' -ForegroundColor Yellow
-  Write-Host '       Please install and sign in to Codex Desktop, VS Code Codex extension, or npm i -g @openai/codex.' -ForegroundColor Yellow
+  Write-Host '       Please install and sign in to Codex Desktop App (or npm i -g @openai/codex).' -ForegroundColor Yellow
 }
 
 # 3. Validate prebuilt dist files

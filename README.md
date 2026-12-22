@@ -17,7 +17,7 @@
   - 支持直接查看文件 Diff、查看任意历史线程、底部直接追加指令
 - **面板内直接审批**：支持捕获 `on-request` 审批请求，直接在侧边栏点击「允许一次 / 本会话全部允许 / 拒绝」。
 - **自动验收 + 切回自动补检**：开启「完成后自动通知验收」后，Codex 执行完成即自动回传给 Antigravity 审 `git diff` 与跑测试；中途切走对话后再切回也会自动补检（原子防重）。
-- **零依赖秒开**：预构建单文件 MCP Server 与单文件 UI，后台静默按需拉起最新版 `codex`（自动识别 Desktop App / VS Code 插件 / 全局 CLI），支持 `useStateDbOnly` 快速读取与模型缓存。
+- **零依赖秒开**：预构建单文件 MCP Server 与单文件 UI，优先直接复用 **Codex Desktop App 自带的 `codex`**（不依赖 VS Code 扩展，未装桌面端时自动兜底全局 CLI），支持 `useStateDbOnly` 快速读取与模型缓存。
 - **可选同步围观**：随时在终端运行 `codex --remote ws://127.0.0.1:4500` 同步接入同一实时会话。
 
 ---
@@ -26,7 +26,7 @@
 
 1. 已安装 **Antigravity**
 2. 已安装 **Node.js 22+**（使用内置 `WebSocket`，无需额外依赖）
-3. 本机已安装并登录 **OpenAI Codex**（Codex 桌面客户端、VS Code Codex 插件或 `npm i -g @openai/codex` 任一即可）
+3. 本机已安装并登录 **OpenAI Codex Desktop App**（不再依赖 VS Code 扩展；无桌面端时也支持 `npm i -g @openai/codex` 作为兜底）
 
 ---
 
