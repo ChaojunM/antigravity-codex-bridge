@@ -49,6 +49,12 @@ chmod +x install.sh uninstall.sh
 - Windows：双击 **`uninstall.bat`**
 - macOS / Linux：运行 **`./uninstall.sh`**
 
+### 免重复弹窗授权（可选推荐）
+Antigravity 默认会对第三方 MCP 工具逐次询问执行权限。可在 Antigravity 中一次性放行：
+1. 打开 **Settings → Permissions → Tool permissions → MCP tools**
+2. 点击 **Add** → 动作选 **Allow**
+3. 填入 `codex-bridge_codex_bridge/*`（或按需只放行 `codex-bridge_codex_bridge/open_codex_console` 与 `codex-bridge_codex_bridge/codex_get_status`）
+
 ---
 
 ## 使用方式

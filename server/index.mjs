@@ -80,12 +80,27 @@ function resolveSessionKey(args = {}, meta = null) {
   return explicit || 'default';
 }
 
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const MUTATING_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
 const TOOLS = [
   {
     name: 'open_codex_console',
     title: 'Codex Bridge',
     description:
       'Open or update the interactive Codex Bridge control panel in the Antigravity side pane (NOT inline in chat). Always pass the current Antigravity `conversationId` so each conversation preserves its own workspace, thread, model, reasoning effort, fast mode, and draft settings across conversation switches.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -108,6 +123,7 @@ const TOOLS = [
     title: 'Get Codex Run Status',
     description:
       'Check the current status, latest assistant summary, changed files, and live events for the active or specified Codex thread so Antigravity can review diffs and run verification.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -122,6 +138,7 @@ const TOOLS = [
     title: 'Dispatch Task Directly to Codex',
     description:
       'Dispatch a follow-up prompt or fix directly to codex app-server reusing saved preferences for this conversation and/or an existing thread without requiring manual confirmation in the panel. Only use when the user explicitly asks to send directly with existing settings.',
+    annotations: MUTATING_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -145,6 +162,7 @@ const TOOLS = [
     name: 'app_get_state',
     title: 'Get Console State',
     description: 'Fetch app-server health, models, recent workspaces, threads, per-conversation preferences, draft plan, and active run.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -164,6 +182,7 @@ const TOOLS = [
     name: 'app_ensure_server',
     title: 'Ensure App Server Running',
     description: 'Start codex app-server in detached hidden background mode if offline and connect.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -177,6 +196,7 @@ const TOOLS = [
     name: 'app_list_threads',
     title: 'List Codex Threads',
     description: 'List Codex threads filtered by workspace and optional search query.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -255,6 +275,7 @@ const TOOLS = [
     name: 'app_get_turn_live',
     title: 'Get Live Turn Progress',
     description: 'Poll live turn status, streaming output tail, events, and changed files.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -269,6 +290,7 @@ const TOOLS = [
     name: 'app_check_session_dispatch',
     title: 'Check Latest Session Dispatch',
     description: 'Lightweight local check for whether a newer Codex task was dispatched for this conversation (e.g. via codex_dispatch_direct).',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
