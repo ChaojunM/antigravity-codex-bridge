@@ -333,6 +333,7 @@ export class CodexAppServerClient {
     this.modelsFetchPromise = null;
     this.liveThreads = new Map();
     this.pendingApprovals = new Map();
+    this.eventWaiters = new Set();
     this.ephemeralSessions = new Map();
     this.dispatchesByThread = new Map();
     this.latestPushedDraft = null;
@@ -624,6 +625,7 @@ export class CodexAppServerClient {
           live.error = params.turn.error.message || JSON.stringify(params.turn.error);
         }
         this._pushEvent(live, `Turn ${live.status}`, live.error || '');
+        this._emitThreadEvent(threadId, 'turn_completed', { status: live.status, turnId: live.turnId });
         break;
       }
       case 'thread/status/changed': {
@@ -707,6 +709,7 @@ export class CodexAppServerClient {
         const msg = params.error?.message || params.message || JSON.stringify(params);
         live.error = msg;
         this._pushEvent(live, 'Error', msg);
+        this._emitThreadEvent(threadId, 'error', { error: msg });
         break;
       }
       default:
@@ -714,14 +717,38 @@ export class CodexAppServerClient {
     }
   }
 
+  _emitThreadEvent(threadId, eventType, payload = {}) {
+    for (const waiter of [...this.eventWaiters]) {
+      if (!waiter.threadId || waiter.threadId === threadId) {
+        this.eventWaiters.delete(waiter);
+        waiter.resolve({ event: eventType, threadId, ...payload });
+      }
+    }
+  }
+
+  _publicRequest(entry) {
+    const { rawId: _raw, ...pub } = entry;
+    return pub;
+  }
+
+  getPendingRequests(threadId = '') {
+    const tid = String(threadId || '').trim();
+    return [...this.pendingApprovals.values()]
+      .filter((a) => !tid || !a.threadId || a.threadId === tid)
+      .map((a) => this._publicRequest(a));
+  }
+
   _handleServerRequest(id, method, params = {}) {
+    const key = String(id);
+    const threadId = params.threadId || '';
+    let entry = null;
+
     if (
       method === 'item/commandExecution/requestApproval' ||
       method === 'item/fileChange/requestApproval'
     ) {
-      const threadId = params.threadId || '';
-      const approval = {
-        requestId: String(id),
+      entry = {
+        requestId: key,
         rawId: id,
         method,
         kind: method === 'item/fileChange/requestApproval' ? 'fileChange' : 'command',
@@ -734,44 +761,248 @@ export class CodexAppServerClient {
         grantRoot: params.grantRoot || '',
         receivedAt: Date.now(),
       };
-      this.pendingApprovals.set(String(id), approval);
-      if (threadId) {
-        const live = this._getOrCreateLive(threadId);
-        this._pushEvent(
-          live,
-          approval.kind === 'fileChange' ? 'Approval needed (file)' : 'Approval needed (cmd)',
-          approval.command || approval.reason || approval.grantRoot || ''
-        );
-      }
+    } else if (method === 'item/permissions/requestApproval') {
+      entry = {
+        requestId: key,
+        rawId: id,
+        method,
+        kind: 'permissions',
+        threadId,
+        turnId: params.turnId || '',
+        itemId: params.itemId || '',
+        command: '',
+        cwd: params.cwd || '',
+        reason: params.reason || '',
+        grantRoot: '',
+        permissions: params.permissions || {},
+        receivedAt: Date.now(),
+      };
+    } else if (method === 'item/tool/requestUserInput') {
+      entry = {
+        requestId: key,
+        rawId: id,
+        method,
+        kind: 'userInput',
+        threadId,
+        turnId: params.turnId || '',
+        itemId: params.itemId || '',
+        command: '',
+        cwd: '',
+        reason: '',
+        grantRoot: '',
+        isBlocking: params.isBlocking !== false,
+        questions: Array.isArray(params.questions)
+          ? params.questions.map((q) => ({
+              id: String(q.id || ''),
+              header: String(q.header || ''),
+              question: String(q.question || ''),
+              isOther: Boolean(q.isOther),
+              isSecret: Boolean(q.isSecret),
+              options: Array.isArray(q.options)
+                ? q.options.map((o) => ({
+                    label: String(o.label || ''),
+                    description: String(o.description || ''),
+                  }))
+                : null,
+            }))
+          : [],
+        receivedAt: Date.now(),
+      };
     }
+
+    if (!entry) return;
+
+    this.pendingApprovals.set(key, entry);
+    if (threadId) {
+      const live = this._getOrCreateLive(threadId);
+      const label =
+        entry.kind === 'userInput'
+          ? 'Question (userInput)'
+          : entry.kind === 'permissions'
+            ? 'Approval needed (permissions)'
+            : entry.kind === 'fileChange'
+              ? 'Approval needed (file)'
+              : 'Approval needed (cmd)';
+      const detail =
+        entry.kind === 'userInput'
+          ? (entry.questions || []).map((q) => q.question || q.header).filter(Boolean).join(' | ')
+          : entry.command || entry.reason || entry.grantRoot || JSON.stringify(entry.permissions || {});
+      this._pushEvent(live, label, detail);
+    }
+    this._emitThreadEvent(threadId, 'pending_request', { request: this._publicRequest(entry) });
   }
 
-  respondApproval({ requestId, decision }) {
-    const key = String(requestId || '');
-    const approval = this.pendingApprovals.get(key);
-    if (!approval) {
-      throw new Error('Approval request not found or already resolved.');
+  respondRequest({ requestId, decision, answers }) {
+    const key = String(requestId || '').trim();
+    const req = this.pendingApprovals.get(key);
+    if (!req) {
+      throw new Error(`Pending request "${key}" not found or already resolved.`);
     }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('Not connected to codex app-server.');
     }
-    const allowed = ['accept', 'acceptForSession', 'decline', 'cancel'];
-    if (!allowed.includes(decision)) {
-      throw new Error(`Unsupported decision: ${decision}`);
+
+    let resultPayload;
+    if (req.kind === 'userInput') {
+      if (!answers || typeof answers !== 'object') {
+        throw new Error('`answers` object mapping questionId -> string | string[] is required for userInput requests.');
+      }
+      const normalized = {};
+      for (const [qId, val] of Object.entries(answers)) {
+        if (val && typeof val === 'object' && Array.isArray(val.answers)) {
+          normalized[qId] = { answers: val.answers.map((s) => String(s)) };
+        } else if (Array.isArray(val)) {
+          normalized[qId] = { answers: val.map((s) => String(s)) };
+        } else if (val !== undefined && val !== null) {
+          normalized[qId] = { answers: [String(val)] };
+        }
+      }
+      resultPayload = { answers: normalized };
+    } else if (req.kind === 'permissions') {
+      const allowed = ['accept', 'acceptForSession', 'decline', 'cancel'];
+      if (!allowed.includes(decision)) {
+        throw new Error(`Unsupported decision for permissions request: ${decision}`);
+      }
+      if (decision === 'accept' || decision === 'acceptForSession') {
+        resultPayload = {
+          permissions: req.permissions || {},
+          scope: decision === 'acceptForSession' ? 'session' : 'turn',
+        };
+      } else {
+        resultPayload = {
+          permissions: {},
+          scope: 'turn',
+        };
+      }
+    } else {
+      const allowed = ['accept', 'acceptForSession', 'decline', 'cancel'];
+      if (!allowed.includes(decision)) {
+        throw new Error(`Unsupported decision: ${decision}`);
+      }
+      resultPayload = { decision };
     }
+
     this.ws.send(
       JSON.stringify({
         jsonrpc: '2.0',
-        id: approval.rawId,
-        result: { decision },
+        id: req.rawId,
+        result: resultPayload,
       })
     );
     this.pendingApprovals.delete(key);
-    if (approval.threadId) {
-      const live = this._getOrCreateLive(approval.threadId);
-      this._pushEvent(live, `Approval: ${decision}`, approval.command || approval.reason || '');
+
+    if (req.threadId) {
+      const live = this._getOrCreateLive(req.threadId);
+      const summary =
+        req.kind === 'userInput'
+          ? JSON.stringify(resultPayload.answers).slice(0, 180)
+          : `${decision} ${req.command || req.reason || ''}`.trim();
+      this._pushEvent(live, req.kind === 'userInput' ? 'Answered userInput' : `Approval: ${decision}`, summary);
     }
-    return { ok: true, requestId: key, decision };
+    return { ok: true, requestId: key, kind: req.kind, decision: decision || null };
+  }
+
+  respondApproval({ requestId, decision }) {
+    return this.respondRequest({ requestId, decision });
+  }
+
+  async waitForEvent({ threadId = '', sessionKey = 'default', timeoutSec = 90 } = {}) {
+    await this.ensureConnected({ autoStart: false });
+    const initial = await this.getLiveStatus(threadId, sessionKey);
+    if (!initial.hasActive || !initial.live?.threadId) {
+      return {
+        event: 'no_active_thread',
+        threadId: '',
+        status: 'idle',
+        pendingRequests: [],
+      };
+    }
+
+    const targetId = initial.live.threadId;
+    const initialPending = this.getPendingRequests(targetId);
+    if (initialPending.length > 0) {
+      return {
+        event: 'pending_request',
+        threadId: targetId,
+        turnId: initial.live.turnId,
+        status: initial.live.status,
+        cwd: initial.live.cwd,
+        pendingRequests: initialPending,
+      };
+    }
+
+    const terminalStatuses = new Set(['completed', 'failed', 'interrupted']);
+    if (terminalStatuses.has(initial.live.status)) {
+      return {
+        event: 'turn_completed',
+        threadId: targetId,
+        turnId: initial.live.turnId,
+        status: initial.live.status,
+        cwd: initial.live.cwd,
+        changedFiles: initial.live.changedFiles || [],
+        summary: (initial.live.agentMessage || '').slice(-1000),
+        error: initial.live.error || null,
+        pendingRequests: [],
+      };
+    }
+
+    const clampedMs = Math.max(5, Math.min(240, Number(timeoutSec) || 90)) * 1000;
+    const triggered = await new Promise((resolve) => {
+      const waiter = {
+        threadId: targetId,
+        resolve: (ev) => {
+          clearTimeout(timer);
+          resolve(ev);
+        },
+      };
+      const timer = setTimeout(() => {
+        this.eventWaiters.delete(waiter);
+        resolve({ event: 'timeout', threadId: targetId });
+      }, clampedMs);
+      this.eventWaiters.add(waiter);
+    });
+
+    const latest = await this.getLiveStatus(targetId, sessionKey).catch(() => initial);
+    const live = latest.live || initial.live;
+    const pendingRequests = this.getPendingRequests(targetId);
+
+    if (pendingRequests.length > 0) {
+      return {
+        event: 'pending_request',
+        threadId: targetId,
+        turnId: live.turnId,
+        status: live.status,
+        cwd: live.cwd,
+        pendingRequests,
+      };
+    }
+
+    if (terminalStatuses.has(live.status) || triggered.event === 'turn_completed') {
+      return {
+        event: 'turn_completed',
+        threadId: targetId,
+        turnId: live.turnId,
+        status: live.status,
+        cwd: live.cwd,
+        changedFiles: live.changedFiles || [],
+        summary: (live.agentMessage || '').slice(-1000),
+        error: live.error || null,
+        pendingRequests: [],
+      };
+    }
+
+    return {
+      event: triggered.event || 'timeout',
+      threadId: targetId,
+      turnId: live.turnId,
+      status: live.status,
+      cwd: live.cwd,
+      stepCount: live.timeline?.length || 0,
+      recentEvents: (live.events || []).slice(-3),
+      activeCommand: live.activeCommand || '',
+      error: live.error || null,
+      pendingRequests: [],
+    };
   }
 
   _tryConnectOnce(timeoutMs = 2000) {
@@ -838,6 +1069,10 @@ export class CodexAppServerClient {
         this.ws = null;
         this.connected = false;
         this.pendingApprovals.clear();
+        for (const waiter of [...this.eventWaiters]) {
+          this.eventWaiters.delete(waiter);
+          waiter.resolve({ event: 'disconnected', threadId: waiter.threadId });
+        }
         for (const [, entry] of this.pending) {
           entry.reject(new Error('WebSocket connection closed'));
         }
@@ -1584,9 +1819,7 @@ export class CodexAppServerClient {
       }
     }
 
-    const approvals = [...this.pendingApprovals.values()]
-      .filter((a) => !a.threadId || a.threadId === targetId)
-      .map(({ rawId: _raw, ...pub }) => pub);
+    const approvals = this.getPendingRequests(targetId);
 
     return {
       hasActive: true,
@@ -1612,6 +1845,7 @@ export class CodexAppServerClient {
         changedFiles: live.changedFiles || [],
         events: live.events,
         pendingApprovals: approvals,
+        pendingRequests: approvals,
         error: live.error,
       },
     };

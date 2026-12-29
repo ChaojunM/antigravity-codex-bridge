@@ -54,14 +54,25 @@ interface TimelineItem {
   files?: Array<{ path: string; kind: string; diff: string }>;
 }
 
+interface UserInputQuestion {
+  id: string;
+  header: string;
+  question: string;
+  isOther: boolean;
+  isSecret: boolean;
+  options: Array<{ label: string; description: string }> | null;
+}
+
 interface PendingApproval {
   requestId: string;
-  kind: 'command' | 'fileChange';
+  kind: 'command' | 'fileChange' | 'permissions' | 'userInput';
   threadId: string;
   command: string;
   cwd: string;
   reason: string;
   grantRoot: string;
+  permissions?: Record<string, any>;
+  questions?: UserInputQuestion[];
 }
 
 interface LiveRun {
@@ -182,6 +193,8 @@ let activeSessionKey = EPHEMERAL_SESSION_KEY;
 let lastHydratedSessionKey = '';
 let dismissedDraftKey = '';
 const expandedDetailKeys = new Set<string>();
+const notifiedRequestIds = new Set<string>();
+const userInputDrafts: Record<string, Record<string, string>> = {};
 
 const form = {
   cwd: '',
@@ -404,7 +417,8 @@ function isWaitingApproval(): boolean {
   if (!live) return false;
   return (
     (live.pendingApprovals && live.pendingApprovals.length > 0) ||
-    Boolean(live.activeFlags?.includes('waitingOnApproval'))
+    Boolean(live.activeFlags?.includes('waitingOnApproval')) ||
+    Boolean(live.activeFlags?.includes('waitingOnUserInput'))
   );
 }
 
@@ -763,7 +777,7 @@ async function respondApprovalNow(requestId: string, decision: 'accept' | 'accep
   errorBanner = '';
   render();
   try {
-    await callTool('app_respond_approval', { requestId, decision });
+    await callTool('app_respond_request', { requestId, decision });
     notice = decision === 'decline' ? '已拒绝该审批请求。' : '已批准，Codex 继续执行中...';
     await pollLiveStatus();
   } catch (e: any) {
@@ -771,6 +785,66 @@ async function respondApprovalNow(requestId: string, decision: 'accept' | 'accep
   } finally {
     busyAction = '';
     render();
+  }
+}
+
+async function submitUserInputNow(req: PendingApproval) {
+  const drafts = userInputDrafts[req.requestId] || {};
+  const answers: Record<string, string[]> = {};
+  for (const q of req.questions || []) {
+    const val = (drafts[q.id] || '').trim();
+    if (!val) {
+      errorBanner = `请先回答问题：${q.header || q.question}`;
+      render();
+      return;
+    }
+    answers[q.id] = [val];
+  }
+  busyAction = 'approval';
+  errorBanner = '';
+  render();
+  try {
+    await callTool('app_respond_request', { requestId: req.requestId, answers });
+    delete userInputDrafts[req.requestId];
+    notice = '已提交回答，Codex 继续执行中...';
+    await pollLiveStatus();
+  } catch (e: any) {
+    errorBanner = e?.message || String(e);
+  } finally {
+    busyAction = '';
+    render();
+  }
+}
+
+async function maybeNotifyPendingRequests() {
+  if (!form.autoReview || !app.getHostCapabilities()?.message) return;
+  const live = state?.liveStatus?.live;
+  const pending = live?.pendingApprovals || [];
+  if (!live?.threadId || pending.length === 0) return;
+
+  const fresh = pending.filter((r) => !notifiedRequestIds.has(r.requestId));
+  if (fresh.length === 0) return;
+  for (const r of fresh) notifiedRequestIds.add(r.requestId);
+
+  const summaryItems = fresh.map((r) => {
+    if (r.kind === 'userInput') {
+      const qs = (r.questions || []).map((q) => q.question || q.header).filter(Boolean).join('；');
+      return `咨询框(requestId=${r.requestId}): ${qs.slice(0, 140)}`;
+    }
+    const target = r.command || r.reason || r.grantRoot || r.kind;
+    return `权限审批(${r.kind}, requestId=${r.requestId}): ${String(target).slice(0, 140)}`;
+  });
+
+  const msg = `[Codex Bridge 托管响应] Codex 在执行中暂停并等待响应（threadId: \`${live.threadId}\`）：${summaryItems.join(' | ')}。请立即调用 \`invoke_subagent\` 派发独立的 **Codex Supervisor** 子 Agent（不要在主对话中轮询或展开日志）：由子 Agent 调 \`codex_get_status\` 读取完整问题/权限详情，对照已定方案直接调用 \`codex_respond_request\` 代答/放行（仅高危操作或超出原方案边界时才上报本对话向用户确认），并调用 \`codex_wait_for_event\` 继续监管至完成。`;
+  try {
+    await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: msg }],
+    });
+    notice = '检测到 Codex 弹窗请求，已自动委托 Antigravity 子 Agent 处理。';
+    render();
+  } catch {
+    // User can still respond manually in the side pane.
   }
 }
 
@@ -863,6 +937,7 @@ async function pollLiveStatus() {
       }
       state.liveStatus = liveStatus;
       ensurePolling();
+      await maybeNotifyPendingRequests();
       await maybeTriggerAutoReview('live');
       if (activeView === 'config') {
         // Avoid replacing the Config DOM (and resetting textarea scroll/focus) during background polls.
@@ -911,14 +986,14 @@ async function askAntigravityToReview(alreadyClaimed = false) {
     lastDispatch.reviewNotifiedAt = Date.now();
   }
   const msg = live?.threadId
-    ? `Codex 已在工作区 \`${cwd}\` 执行完任务（threadId: \`${live.threadId}\`），请帮我调用 \`codex_get_status\` 查看摘要，并检查 \`git diff\` 与测试结果进行验收。`
-    : `请帮我检查工作区 \`${cwd}\` 的 \`git diff\` 并验收 Codex 的修改。`;
+    ? `[Codex Bridge 隔离验收] Codex 已在工作区 \`${cwd}\` 执行完任务（threadId: \`${live.threadId}\`）。请直接调用 \`invoke_subagent\` 派发一个独立的 **Code Reviewer** 子 Agent 在隔离上下文中完成 \`codex_get_status\`、完整 \`git diff\` 审阅与测试验证，并**只向本主对话返回 10 行以内的精简验收结论**（严禁在主对话上下文中展开大段 diff 或测试日志）。`
+    : `[Codex Bridge 隔离验收] 请派发独立的 **Code Reviewer** 子 Agent 检查工作区 \`${cwd}\` 的 \`git diff\` 并验证 Codex 的修改，仅向主对话返回精简验收结论。`;
   try {
     await app.sendMessage({
       role: 'user',
       content: [{ type: 'text', text: msg }],
     });
-    notice = '已通知 Antigravity 开始审查验收。';
+    notice = '已通知 Antigravity 派发子 Agent 进行隔离验收。';
     render();
   } catch (e: any) {
     errorBanner = e?.message || String(e);
@@ -1135,8 +1210,11 @@ function renderProcessView(
         : live?.status === 'failed'
           ? 'offline'
           : '';
+  const hasUserInput = approvals.some((a) => a.kind === 'userInput') || Boolean(live?.activeFlags?.includes('waitingOnUserInput'));
   const statusPillText = waitingApproval
-    ? '等待审批'
+    ? hasUserInput
+      ? '等待回复'
+      : '等待审批'
     : running
       ? '处理中'
       : live?.status === 'completed'
@@ -1215,29 +1293,83 @@ function renderProcessView(
       ${
         approvals.length > 0
           ? approvals
-              .map(
-                (a) => `
+              .map((a) => {
+                if (a.kind === 'userInput') {
+                  const drafts = userInputDrafts[a.requestId] || {};
+                  return `
+              <div class="approval-card">
+                <div class="approval-title">💬 Codex 咨询提问（等待回复）</div>
+                ${(a.questions || [])
+                  .map((q) => {
+                    const currentVal = drafts[q.id] || '';
+                    return `
+                    <div class="field" style="gap:5px;">
+                      <label>${q.header ? `[${esc(q.header)}] ` : ''}${esc(q.question)}</label>
+                      ${
+                        Array.isArray(q.options) && q.options.length > 0
+                          ? `<div class="pills">
+                              ${q.options
+                                .map(
+                                  (opt) => `
+                                  <button
+                                    type="button"
+                                    class="pill-btn ${currentVal === opt.label ? 'active' : ''}"
+                                    data-ui-req="${esc(a.requestId)}"
+                                    data-ui-qid="${esc(q.id)}"
+                                    data-ui-opt="${esc(opt.label)}"
+                                    title="${esc(opt.description)}"
+                                  >${esc(opt.label)}</button>`
+                                )
+                                .join('')}
+                            </div>`
+                          : ''
+                      }
+                      <input
+                        type="text"
+                        data-ui-input-req="${esc(a.requestId)}"
+                        data-ui-input-qid="${esc(q.id)}"
+                        value="${esc(currentVal)}"
+                        placeholder="${q.options?.length ? '点选上方选项或直接输入自定义回复...' : '请输入回复...'}"
+                      />
+                    </div>
+                  `;
+                  })
+                  .join('')}
+                <div class="row" style="justify-content:flex-end;">
+                  <button type="button" class="primary btn-mini" data-submit-ui="${esc(a.requestId)}" ${busyAction === 'approval' ? 'disabled' : ''}>提交回答</button>
+                </div>
+              </div>
+            `;
+                }
+                const kindLabel =
+                  a.kind === 'fileChange'
+                    ? '文件修改'
+                    : a.kind === 'permissions'
+                      ? '扩展权限'
+                      : '命令执行';
+                return `
               <div class="approval-card">
                 <div class="approval-title">
-                  ⚠ Codex 请求审批（${a.kind === 'fileChange' ? '文件修改' : '命令执行'}）
+                  ⚠ Codex 请求审批（${esc(kindLabel)}）
                 </div>
                 ${a.reason ? `<div class="hint" style="color:var(--text-1);">${esc(a.reason)}</div>` : ''}
                 ${a.command ? `<div class="approval-cmd">$ ${esc(a.command)}</div>` : ''}
                 ${a.grantRoot ? `<div class="approval-cmd">${esc(a.grantRoot)}</div>` : ''}
+                ${a.kind === 'permissions' && a.permissions ? `<div class="approval-cmd">${esc(JSON.stringify(a.permissions))}</div>` : ''}
                 <div class="row" style="flex-wrap:wrap;">
                   <button type="button" class="primary btn-mini" data-approve-id="${esc(a.requestId)}" data-approve-dec="accept" ${busyAction === 'approval' ? 'disabled' : ''}>允许一次</button>
                   <button type="button" class="btn-mini" data-approve-id="${esc(a.requestId)}" data-approve-dec="acceptForSession" ${busyAction === 'approval' ? 'disabled' : ''}>本会话全部允许</button>
                   <button type="button" class="danger btn-mini" data-approve-id="${esc(a.requestId)}" data-approve-dec="decline" ${busyAction === 'approval' ? 'disabled' : ''}>拒绝</button>
                 </div>
               </div>
-            `
-              )
+            `;
+              })
               .join('')
           : waitingApproval
             ? `<div class="approval-card">
-                 <div class="approval-title">⚠ 该线程当前暂停在「等待审批」（waitingOnApproval）</div>
+                 <div class="approval-title">⚠ 该线程当前暂停在「${hasUserInput ? '等待用户回复' : '等待审批'}」</div>
                  <div class="hint" style="color:var(--text-1);">
-                   审批请求发生在本面板重连之前。请在终端运行 <code class="mono">${esc(health.remoteCommand)}</code> 完成审批，或点右上角「中断」后在配置页把审批策略改为 <code class="mono">never</code> 继续执行。
+                   请求发生在本面板重连之前。请在终端运行 <code class="mono">${esc(health.remoteCommand)}</code> 完成交互，或点右上角「中断」后继续。
                  </div>
                </div>`
             : ''
@@ -1615,7 +1747,7 @@ function render() {
             canSendMessage
               ? `<label class="row hint" style="cursor:pointer;">
                   <input type="checkbox" id="chk-auto-review" ${form.autoReview ? 'checked' : ''} />
-                  <span>完成后自动通知验收</span>
+                  <span>自动代答与子 Agent 隔离验收</span>
                 </label>`
               : `<span class="hint">派发后将自动切换到「实时过程」</span>`
           }
@@ -1737,6 +1869,34 @@ function bindEvents() {
       const id = btn.dataset.approveId || '';
       const dec = btn.dataset.approveDec as 'accept' | 'acceptForSession' | 'decline';
       if (id && dec) void respondApprovalNow(id, dec);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-ui-opt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const reqId = btn.dataset.uiReq || '';
+      const qId = btn.dataset.uiQid || '';
+      const opt = btn.dataset.uiOpt || '';
+      if (!reqId || !qId) return;
+      userInputDrafts[reqId] = { ...(userInputDrafts[reqId] || {}), [qId]: opt };
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement>('[data-ui-input-req]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const reqId = inp.dataset.uiInputReq || '';
+      const qId = inp.dataset.uiInputQid || '';
+      if (!reqId || !qId) return;
+      userInputDrafts[reqId] = { ...(userInputDrafts[reqId] || {}), [qId]: inp.value };
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-submit-ui]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const reqId = btn.dataset.submitUi || '';
+      const req = (state?.liveStatus?.live?.pendingApprovals || []).find((a) => a.requestId === reqId);
+      if (req) void submitUserInputNow(req);
     });
   });
 

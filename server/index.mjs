@@ -122,14 +122,56 @@ const TOOLS = [
     name: 'codex_get_status',
     title: 'Get Codex Run Status',
     description:
-      'Check the current status, latest assistant summary, changed files, and live events for the active or specified Codex thread so Antigravity can review diffs and run verification.',
+      'Check the current status, pending approval/question requests, changed files, and concise summary for the active or specified Codex thread. Designed for compact context usage; pass fullSummary=true only if you need the full response text.',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
         conversationId: { type: 'string', description: 'Optional Antigravity conversation ID.' },
         threadId: { type: 'string', description: 'Optional Codex thread ID. Defaults to the most recently dispatched thread for this conversation.' },
+        fullSummary: { type: 'boolean', description: 'If true, include up to 6000 chars of Codex final message instead of the compact 1000-char tail.' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_wait_for_event',
+    title: 'Wait for Codex Event',
+    description:
+      'Wait (event-driven, zero polling overhead) until the active Codex thread either hits a pending approval/userInput question, finishes its turn (completed/failed/interrupted), or reaches timeoutSec. Ideal for a Codex Supervisor subagent.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: { type: 'string', description: 'Optional Antigravity conversation ID.' },
+        threadId: { type: 'string', description: 'Optional Codex thread ID. Defaults to the conversation latest dispatched thread.' },
+        timeoutSec: { type: 'number', description: 'Max seconds to wait before returning a heartbeat timeout (5..240, default 90).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_respond_request',
+    title: 'Respond to Codex Approval or Question',
+    description:
+      'Respond directly to a pending Codex command/file/permissions approval or requestUserInput question so Codex can continue without manual intervention.',
+    annotations: MUTATING_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        requestId: { type: 'string', description: 'The pending requestId returned by codex_wait_for_event or codex_get_status.' },
+        decision: {
+          type: 'string',
+          enum: ['accept', 'acceptForSession', 'decline', 'cancel'],
+          description: 'Decision for command/fileChange/permissions approval requests.',
+        },
+        answers: {
+          type: 'object',
+          description: 'For userInput question requests: map of questionId -> answer string or array of strings.',
+          additionalProperties: true,
+        },
+      },
+      required: ['requestId'],
       additionalProperties: false,
     },
   },
@@ -333,7 +375,7 @@ const TOOLS = [
   {
     name: 'app_respond_approval',
     title: 'Respond to Codex Approval Request',
-    description: 'Accept or decline a pending Codex command or file-change approval request directly from the panel.',
+    description: 'Accept or decline a pending Codex command, file-change, or permissions approval request directly from the panel.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -341,6 +383,22 @@ const TOOLS = [
         decision: { type: 'string', enum: ['accept', 'acceptForSession', 'decline', 'cancel'] },
       },
       required: ['requestId', 'decision'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_respond_request',
+    title: 'Respond to Codex Interactive Request',
+    description: 'Answer a pending Codex userInput question or approval request from the side pane UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        requestId: { type: 'string' },
+        decision: { type: 'string', enum: ['accept', 'acceptForSession', 'decline', 'cancel'] },
+        answers: { type: 'object', additionalProperties: true },
+      },
+      required: ['requestId'],
       additionalProperties: false,
     },
     _meta: APP_ONLY_META,
@@ -496,6 +554,31 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: TOOLS,
 }));
 
+function formatPendingRequestsText(pending = []) {
+  if (!Array.isArray(pending) || pending.length === 0) return '';
+  const blocks = ['\nPending Interactive Requests:'];
+  for (const r of pending) {
+    if (r.kind === 'userInput') {
+      blocks.push(`- [requestId=${r.requestId}] kind=userInput (questions: ${(r.questions || []).length})`);
+      for (const q of r.questions || []) {
+        const opts = Array.isArray(q.options) && q.options.length
+          ? ` | options: ${q.options.map((o) => o.label + (o.description ? ` (${o.description})` : '')).join('; ')}`
+          : '';
+        blocks.push(`    questionId=${q.id} | ${q.header ? `[${q.header}] ` : ''}${q.question}${opts}`);
+      }
+    } else if (r.kind === 'permissions') {
+      blocks.push(
+        `- [requestId=${r.requestId}] kind=permissions | cwd=${r.cwd || ''} | reason=${r.reason || ''} | permissions=${JSON.stringify(r.permissions || {})}`
+      );
+    } else {
+      blocks.push(
+        `- [requestId=${r.requestId}] kind=${r.kind} | command=${r.command || ''} | grantRoot=${r.grantRoot || ''} | reason=${r.reason || ''}`
+      );
+    }
+  }
+  return blocks.join('\n');
+}
+
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const { name, arguments: args = {} } = request.params;
   const sessionKey = resolveSessionKey(args, request.params._meta || extra?._meta || null);
@@ -562,21 +645,67 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
           };
         }
         const live = status.live;
+        const maxSummary = args.fullSummary ? 6000 : 1000;
+        const pendingText = formatPendingRequestsText(live.pendingRequests || live.pendingApprovals || []);
         const lines = [
           `Thread ID: ${live.threadId}`,
           `Turn ID: ${live.turnId || 'N/A'}`,
           `Status: ${live.status}`,
-          status.lastDispatch?.cwd ? `Workspace: ${status.lastDispatch.cwd}` : '',
+          status.lastDispatch?.cwd ? `Workspace: ${status.lastDispatch.cwd}` : live.cwd ? `Workspace: ${live.cwd}` : '',
           status.lastDispatch?.model
             ? `Config: ${status.lastDispatch.model} / effort=${status.lastDispatch.effort || 'default'} / tier=${status.lastDispatch.serviceTier || 'default'}`
             : '',
-          live.changedFiles?.length ? `Changed files: ${live.changedFiles.join(', ')}` : '',
+          live.changedFiles?.length ? `Changed files (${live.changedFiles.length}): ${live.changedFiles.join(', ')}` : '',
           live.error ? `Error: ${live.error}` : '',
-          live.agentMessage ? `\nLatest Codex Summary:\n${live.agentMessage.slice(-3000)}` : '',
+          pendingText,
+          live.agentMessage ? `\nLatest Codex Summary:\n${live.agentMessage.slice(-maxSummary)}` : '',
         ].filter(Boolean);
         return {
           content: [{ type: 'text', text: lines.join('\n') }],
           structuredContent: status,
+        };
+      }
+
+      case 'codex_wait_for_event': {
+        const res = await codex.waitForEvent({
+          threadId: args.threadId || '',
+          sessionKey,
+          timeoutSec: args.timeoutSec ?? 90,
+        });
+        const pendingText = formatPendingRequestsText(res.pendingRequests || []);
+        const lines = [
+          `Event: ${res.event}`,
+          res.threadId ? `Thread ID: ${res.threadId}` : '',
+          res.turnId ? `Turn ID: ${res.turnId}` : '',
+          res.status ? `Status: ${res.status}` : '',
+          res.cwd ? `Workspace: ${res.cwd}` : '',
+          res.changedFiles?.length ? `Changed files (${res.changedFiles.length}): ${res.changedFiles.join(', ')}` : '',
+          res.stepCount ? `Steps so far: ${res.stepCount}` : '',
+          res.activeCommand ? `Active command: ${res.activeCommand}` : '',
+          res.error ? `Error: ${res.error}` : '',
+          pendingText,
+          res.summary ? `\nSummary:\n${res.summary}` : '',
+        ].filter(Boolean);
+        return {
+          content: [{ type: 'text', text: lines.join('\n') }],
+          structuredContent: res,
+        };
+      }
+
+      case 'codex_respond_request': {
+        const res = codex.respondRequest({
+          requestId: args.requestId,
+          decision: args.decision,
+          answers: args.answers,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `已响应 Codex 请求（requestId=${res.requestId}, kind=${res.kind}${res.decision ? `, decision=${res.decision}` : ''}）。可继续调用 codex_wait_for_event 监管直到完成。`,
+            },
+          ],
+          structuredContent: res,
         };
       }
 
@@ -722,6 +851,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
         });
         return {
           content: [{ type: 'text', text: `Approval responded: ${args.decision}` }],
+          structuredContent: res,
+        };
+      }
+
+      case 'app_respond_request': {
+        const res = codex.respondRequest({
+          requestId: args.requestId,
+          decision: args.decision,
+          answers: args.answers,
+        });
+        return {
+          content: [{ type: 'text', text: `Request responded (${res.kind}).` }],
           structuredContent: res,
         };
       }
